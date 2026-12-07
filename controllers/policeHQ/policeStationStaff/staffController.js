@@ -200,147 +200,17 @@ const changePassword = async (req, res) => {
     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };
  
-// --- LEAVE REQUEST (With Duplicate & Date Overlap Prevention) ---
+// --- LEAVE REQUEST (Screens 5, 6) ---
 const submitLeave = async (req, res) => {
     try {
         const { leaveType, duration, startDate, endDate, reason } = req.body;
-        const staffId = req.user.id;
-
-        if (!startDate || !endDate) {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Start date and end date are required." 
-            });
-        }
-
-        const reqStart = moment(startDate).startOf('day').toDate();
-        const reqEnd = moment(endDate).endOf('day').toDate();
-
-        if (reqStart > reqEnd) {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Start date cannot be after end date." 
-            });
-        }
-
-        // Prevent duplicate or overlapping Pending/Approved leave requests for the same officer
-        const existingOverlap = await LeaveRequest.findOne({
-            staffId,
-            requestType: 'Leave',
-            status: { $in: ['Pending', 'Approved'] },
-            startDate: { $lte: reqEnd },
-            endDate: { $gte: reqStart }
-        });
-
-        if (existingOverlap) {
-            return res.status(400).json({
-                success: false,
-                isDuplicate: true,
-                message: `You already have a ${existingOverlap.status} leave request for these dates (${moment(existingOverlap.startDate).format('DD MMM YYYY')} - ${moment(existingOverlap.endDate).format('DD MMM YYYY')}).`
-            });
-        }
-
         const leave = await LeaveRequest.create({
             stationId: req.user.stationId,
-            staffId,
-            requestType: 'Leave',
-            leaveType: leaveType || 'Sick Leave',
-            duration: duration || "1 Day",
-            startDate: reqStart,
-            endDate: reqEnd,
-            reason
+            staffId: req.user.id,
+            leaveType, duration, startDate, endDate, reason
         });
-
-        return res.status(201).json({ 
-            success: true, 
-            message: "Leave Request Submitted", 
-            data: leave 
-        });
-    } catch (error) { 
-        return res.status(500).json({ success: false, message: error.message }); 
-    }
-};
-
-/**
- * 2. SUBMIT ROSTER REQUEST (Leave, Present, Shift Change, Overtime)
- * With Duplicate & Overlapping Date Guard
- */
-const submitRosterRequest = async (req, res) => {
-    try {
-        const { requestType, leaveType, duration, startDate, endDate, reason, fromShift, toShift } = req.body;
-        const staffId = req.user.id;
-        const targetRequestType = requestType || 'Leave';
-
-        if (!startDate || !endDate) {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Start date and end date are required." 
-            });
-        }
-
-        const reqStart = moment(startDate).startOf('day').toDate();
-        const reqEnd = moment(endDate).endOf('day').toDate();
-
-        if (reqStart > reqEnd) {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Start date cannot be after end date." 
-            });
-        }
-
-        // Check if an active Pending or Approved request already exists for the same staff and overlapping dates
-        const existingOverlap = await LeaveRequest.findOne({
-            staffId,
-            requestType: targetRequestType,
-            status: { $in: ['Pending', 'Approved'] },
-            startDate: { $lte: reqEnd },
-            endDate: { $gte: reqStart }
-        });
-
-        if (existingOverlap) {
-            return res.status(400).json({
-                success: false,
-                isDuplicate: true,
-                message: `You already have a ${existingOverlap.status} ${targetRequestType} request for the selected dates (${moment(existingOverlap.startDate).format('DD MMM YYYY')} to ${moment(existingOverlap.endDate).format('DD MMM YYYY')}).`
-            });
-        }
-
-        let finalReason = reason || "";
-        if (req.file) {
-            finalReason += ` | Attachment: /uploads/police_staff/${req.file.filename}`;
-        }
-
-        const requestPayload = {
-            stationId: req.user.stationId,
-            staffId,
-            requestType: targetRequestType,
-            duration: duration || "1 Day",
-            startDate: reqStart,
-            endDate: reqEnd,
-            reason: finalReason
-        };
-
-        // Schema validation compatibility
-        if (targetRequestType === 'Shift Change' || targetRequestType === 'Present') {
-            requestPayload.leaveType = 'Casual Leave';
-            requestPayload.shiftDetails = {
-                fromShift: fromShift || 'Morning',
-                toShift: toShift || 'Night'
-            };
-        } else {
-            requestPayload.leaveType = leaveType || 'Sick Leave';
-        }
-
-        const leave = await LeaveRequest.create(requestPayload);
-
-        return res.status(201).json({
-            success: true,
-            message: `${targetRequestType} Request Submitted successfully`,
-            data: leave
-        });
-    } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
-    }
+        res.status(201).json({ success: true, message: "Leave Request Submitted", data: leave });
+    } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };
  
 /**
@@ -377,51 +247,51 @@ const checkInShift = async (req, res) => {
     }
 };
 
-// /**
-//  * 2. SUBMIT ROSTER REQUEST (Leave, Present, Shift Change, Overtime)
-//  * Figma Link: Screen 41 (Present Tab), Screen 43 (Leave Tab with Medical Certificate upload)
-//  */
-// const submitRosterRequest = async (req, res) => {
-//     try {
-//         const { requestType, leaveType, duration, startDate, endDate, reason, fromShift, toShift } = req.body;
+/**
+ * 2. SUBMIT ROSTER REQUEST (Leave, Present, Shift Change, Overtime)
+ * Figma Link: Screen 41 (Present Tab), Screen 43 (Leave Tab with Medical Certificate upload)
+ */
+const submitRosterRequest = async (req, res) => {
+    try {
+        const { requestType, leaveType, duration, startDate, endDate, reason, fromShift, toShift } = req.body;
 
-//         const requestPayload = {
-//             stationId: req.user.stationId,
-//             staffId: req.user.id,
-//             requestType: requestType || 'Leave',
-//             duration: duration || "1 Day",
-//             startDate,
-//             endDate,
-//             reason
-//         };
+        const requestPayload = {
+            stationId: req.user.stationId,
+            staffId: req.user.id,
+            requestType: requestType || 'Leave',
+            duration: duration || "1 Day",
+            startDate,
+            endDate,
+            reason
+        };
 
-//         // Figma Screen 43: Medical Certificate Attachment handling (Optional)
-//         if (req.file) {
-//             requestPayload.reason += ` | Attachment: /uploads/police_staff/${req.file.filename}`;
-//         }
+        // Figma Screen 43: Medical Certificate Attachment handling (Optional)
+        if (req.file) {
+            requestPayload.reason += ` | Attachment: /uploads/police_staff/${req.file.filename}`;
+        }
 
-//         // Schema validation compatibility (leaveType is required in Mongoose Schema)
-//         if (requestType === 'Shift Change' || requestType === 'Present') {
-//             requestPayload.leaveType = 'Casual Leave'; // Fallback mapping to satisfy schema schema validator
-//             requestPayload.shiftDetails = {
-//                 fromShift: fromShift || 'Morning',
-//                 toShift: toShift || 'Night'
-//             };
-//         } else {
-//             requestPayload.leaveType = leaveType || 'Sick Leave';
-//         }
+        // Schema validation compatibility (leaveType is required in Mongoose Schema)
+        if (requestType === 'Shift Change' || requestType === 'Present') {
+            requestPayload.leaveType = 'Casual Leave'; // Fallback mapping to satisfy schema schema validator
+            requestPayload.shiftDetails = {
+                fromShift: fromShift || 'Morning',
+                toShift: toShift || 'Night'
+            };
+        } else {
+            requestPayload.leaveType = leaveType || 'Sick Leave';
+        }
 
-//         const leave = await LeaveRequest.create(requestPayload);
+        const leave = await LeaveRequest.create(requestPayload);
 
-//         res.status(201).json({
-//             success: true,
-//             message: `${requestType || 'Leave'} Request Submitted successfully`,
-//             data: leave
-//         });
-//     } catch (error) {
-//         res.status(500).json({ success: false, message: error.message });
-//     }
-// };
+        res.status(201).json({
+            success: true,
+            message: `${requestType || 'Leave'} Request Submitted successfully`,
+            data: leave
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
 
 /**
  * 3. CLOSE CASE WITH REMARKS & FINAL REPORT FILE

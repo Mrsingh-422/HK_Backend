@@ -256,24 +256,72 @@ const getStaffRoster = async (req, res) => {
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
  
+/**
+ * Legacy Leave Manage Handler (Production-Hardened with Date-Overlap Cleanup & Active Date Check)
+ * Endpoint: PUT /policeStation/station/leave/manage/:id
+ */
 const manageLeaveRequest = async (req, res) => {
     try {
         const { status, rejectionReason } = req.body;
-        const leave = await LeaveRequest.findById(req.params.id);
-        if (!leave) return res.status(404).json({ message: "Request not found" });
- 
-        leave.status = status;
-        if (status === 'Rejected') leave.rejectionReason = rejectionReason;
-        await leave.save();
- 
-        // Update Staff Status automatically
-        if (status === 'Approved') {
-            await PoliceStaff.findByIdAndUpdate(leave.staffId, { status: 'On Leave' });
+
+        if (!['Approved', 'Rejected'].includes(status)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: "Invalid status. Allowed values: 'Approved' or 'Rejected'." 
+            });
         }
- 
-        res.json({ success: true, message: `Leave ${status} successfully` });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+
+        // Security check: Ensure request belongs to the logged-in Police Station
+        const leave = await LeaveRequest.findOne({ _id: req.params.id, stationId: req.user.id });
+        if (!leave) {
+            return res.status(404).json({ success: false, message: "Request not found or unauthorized" });
+        }
+
+        leave.status = status;
+        if (status === 'Rejected') {
+            leave.rejectionReason = rejectionReason || "Operational requirements";
+        }
+        await leave.save();
+
+        const targetStaffId = leave.staffId?._id ? leave.staffId._id : leave.staffId;
+
+        // Only set officer to 'On Leave' immediately if today falls within the approved leave date range
+        if (status === 'Approved' && targetStaffId && leave.startDate && leave.endDate) {
+            const now = moment();
+            const isLeaveActiveToday = now.isBetween(
+                moment(leave.startDate).startOf('day'),
+                moment(leave.endDate).endOf('day'),
+                null,
+                '[]'
+            );
+
+            if (isLeaveActiveToday) {
+                await PoliceStaff.findByIdAndUpdate(targetStaffId, { status: 'On Leave' });
+            }
+        }
+
+        // Auto-delete only overlapping duplicate Pending requests for the same staff
+        if (targetStaffId && leave.startDate && leave.endDate) {
+            const reqStart = moment(leave.startDate).startOf('day').toDate();
+            const reqEnd = moment(leave.endDate).endOf('day').toDate();
+
+            await LeaveRequest.deleteMany({
+                _id: { $ne: leave._id },
+                stationId: req.user.id,
+                staffId: targetStaffId,
+                requestType: leave.requestType || 'Leave',
+                status: 'Pending',
+                startDate: { $lte: reqEnd },
+                endDate: { $gte: reqStart }
+            });
+        }
+
+        res.json({ success: true, message: `Leave ${status} successfully`, data: leave });
+    } catch (error) { 
+        res.status(500).json({ success: false, message: error.message }); 
+    }
 };
+
  
 // --- 5. PROFILE & JURISDICTION (Screens 17, 18, 19, 21) ---
  
@@ -376,8 +424,9 @@ const updateStationPreferences = async (req, res) => {
 };
 
 /**
- * 3. GET ROSTER ACTIVE PENDING REQUESTS (Leaves & Shift changes)
+ * 3. GET ROSTER ACTIVE PENDING REQUESTS (Smart Date-Overlap Deduplication)
  * Figma Link: Screen 32 (New Request list - All, Leave, Shift Change tabs)
+ * Endpoint: GET /policeStation/station/roster-requests
  */
 const getRosterRequests = async (req, res) => {
     try {
@@ -388,21 +437,75 @@ const getRosterRequests = async (req, res) => {
             query.requestType = type;
         }
 
+        // Sort newest first so the officer's most recent submission is kept
         const requests = await LeaveRequest.find(query)
-            .populate('staffId', 'fullName badgeId rank profileImage');
+            .populate('staffId', 'fullName badgeId rank profileImage')
+            .sort({ createdAt: -1 });
+
+        const uniqueRequests = [];
+        const duplicateIdsToDelete = [];
+
+        for (const reqItem of requests) {
+            // Skip or clean orphaned records where staffId is missing
+            const rawStaffId = reqItem.staffId?._id || reqItem.staffId;
+            if (!rawStaffId) {
+                continue;
+            }
+
+            const staffIdStr = String(rawStaffId);
+            const reqTypeStr = String(reqItem.requestType || 'Leave');
+            const itemStart = reqItem.startDate ? moment(reqItem.startDate).startOf('day') : null;
+            const itemEnd = reqItem.endDate ? moment(reqItem.endDate).endOf('day') : null;
+
+            // Check if we already kept a newer Pending request for the same officer & requestType with overlapping dates
+            const isOverlappingDuplicate = uniqueRequests.some(keptItem => {
+                const keptStaffId = String(keptItem.staffId?._id || keptItem.staffId);
+                const keptType = String(keptItem.requestType || 'Leave');
+
+                if (keptStaffId !== staffIdStr || keptType !== reqTypeStr) {
+                    return false;
+                }
+
+                // If dates are missing on either record, treat same staff + type as duplicate
+                if (!itemStart || !itemEnd || !keptItem.startDate || !keptItem.endDate) {
+                    return true;
+                }
+
+                const keptStart = moment(keptItem.startDate).startOf('day');
+                const keptEnd = moment(keptItem.endDate).endOf('day');
+
+                // Overlap condition: StartA <= EndB AND EndA >= StartB
+                return itemStart.isSameOrBefore(keptEnd) && itemEnd.isSameOrAfter(keptStart);
+            });
+
+            if (!isOverlappingDuplicate) {
+                uniqueRequests.push(reqItem);
+            } else {
+                duplicateIdsToDelete.push(reqItem._id);
+            }
+        }
+
+        // Automatically remove overlapping duplicate pending requests from MongoDB
+        if (duplicateIdsToDelete.length > 0) {
+            await LeaveRequest.deleteMany({ _id: { $in: duplicateIdsToDelete } });
+        }
 
         res.json({
             success: true,
-            count: requests.length,
-            data: requests
+            count: uniqueRequests.length,
+            duplicatesCleaned: duplicateIdsToDelete.length,
+            data: uniqueRequests
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
 };
 
+
+
 /**
- * 4. MANAGE ROSTER REQUEST (APPROVE / REJECT WITH AUTO-DUPLICATE CLEANUP)
+ * 4. MANAGE ROSTER REQUEST (APPROVE / REJECT WITH OVERLAP CLEANUP & ACTIVE DATE CHECK)
+ * Figma Link: Screen 10 (Leave request accepted modal) & Screen 31 (Reject Request Reason list)
  * Endpoint: PUT /policeStation/station/roster-requests/:id/manage
  */
 const manageRosterRequest = async (req, res) => {
@@ -417,9 +520,10 @@ const manageRosterRequest = async (req, res) => {
             });
         }
 
-        const request = await LeaveRequest.findById(id);
+        // Security check: Ensure request belongs to the logged-in Police Station
+        const request = await LeaveRequest.findOne({ _id: id, stationId: req.user.id });
         if (!request) {
-            return res.status(404).json({ success: false, message: "Request not found" });
+            return res.status(404).json({ success: false, message: "Request not found or unauthorized" });
         }
 
         request.status = status;
@@ -431,36 +535,48 @@ const manageRosterRequest = async (req, res) => {
         // Extract raw ObjectId safely whether staffId is populated or not
         const targetStaffId = request.staffId?._id ? request.staffId._id : request.staffId;
 
+        // Update staff status immediately only if today falls within the request's startDate and endDate
         if (status === 'Approved' && targetStaffId) {
-            const statusToSet = request.requestType === 'Leave' ? 'On Leave' : 'On Duty';
-            await PoliceStaff.findByIdAndUpdate(targetStaffId, { status: statusToSet });
+            const now = moment();
+            const isEffectiveToday = (!request.startDate || !request.endDate) ? true : now.isBetween(
+                moment(request.startDate).startOf('day'),
+                moment(request.endDate).endOf('day'),
+                null,
+                '[]'
+            );
+
+            if (isEffectiveToday) {
+                const statusToSet = request.requestType === 'Leave' ? 'On Leave' : 'On Duty';
+                await PoliceStaff.findByIdAndUpdate(targetStaffId, { status: statusToSet });
+            }
         }
 
-        // Auto-clean any accidental duplicate Pending requests for the same officer & overlapping dates
-        let duplicatesRemoved = 0;
+        // Auto-delete any remaining overlapping duplicate Pending requests for the same officer
+        let duplicatesCleaned = 0;
         if (targetStaffId && request.startDate && request.endDate) {
             const reqStart = moment(request.startDate).startOf('day').toDate();
             const reqEnd = moment(request.endDate).endOf('day').toDate();
 
-            const cleanupResult = await LeaveRequest.deleteMany({
+            const cleanup = await LeaveRequest.deleteMany({
                 _id: { $ne: request._id },
+                stationId: req.user.id,
                 staffId: targetStaffId,
-                requestType: request.requestType,
+                requestType: request.requestType || 'Leave',
                 status: 'Pending',
                 startDate: { $lte: reqEnd },
                 endDate: { $gte: reqStart }
             });
-            duplicatesRemoved = cleanupResult.deletedCount || 0;
+            duplicatesCleaned = cleanup.deletedCount || 0;
         }
 
-        return res.status(200).json({
+        res.json({
             success: true,
-            message: `Roster request ${request.requestType} marked as ${status}` + (duplicatesRemoved > 0 ? ` (${duplicatesRemoved} duplicate pending request(s) auto-cleaned).` : ""),
-            duplicatesRemoved,
+            message: `Roster request ${request.requestType} marked as ${status}`,
+            duplicatesCleaned,
             data: request
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
