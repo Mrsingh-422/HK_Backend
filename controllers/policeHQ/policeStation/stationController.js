@@ -6,6 +6,7 @@ const Notification = require('../../../models/PoliceNotification');
 const {getDistance} = require('../../../utils/helpers')
 const bcrypt = require('bcryptjs');
 const moment = require('moment'); 
+const { deleteFile } = require('../../../utils/fileHandler');
  
 // @desc    Get Police Station Dashboard Stats (Includes 'Accepted' in active pending cases)
 // @route   GET /policeStation/station/dashboard
@@ -137,23 +138,6 @@ const removeStaff = async (req, res) => {
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
  
-// // Get Staff for Assignment Selection (Screen 24 & 25)
-// const getStaffList = async (req, res) => {
-//     try {
-//         const { search } = req.query;
-//         let query = { stationId: req.user.id, isActive: true };
-        
-//         if (search) {
-//             query.$or = [
-//                 { fullName: { $regex: search, $options: 'i' } },
-//                 { badgeId: { $regex: search, $options: 'i' } }
-//             ];
-//         }
- 
-//         const staff = await PoliceStaff.find(query);
-//         res.json({ success: true, data: staff });
-//     } catch (error) { res.status(500).json({ message: error.message }); }
-// };
  
 const getStaffList = async (req, res) => {
     try {
@@ -339,13 +323,74 @@ const getStationProfile = async (req, res) => {
  
 const updateStationProfile = async (req, res) => {
     try {
-        const updates = req.body;
-        if (req.file) updates.profileImage = `/uploads/police_stations/${req.file.filename}`;
-        
-        const station = await PoliceStation.findByIdAndUpdate(req.user.id, updates, { new: true });
-        res.json({ success: true, message: "Profile Updated", data: station });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        const stationId = req.user.id;
+        const updates = { ...req.body };
+
+        const currentStation = await PoliceStation.findById(stationId);
+        if (!currentStation) {
+            return res.status(404).json({ success: false, message: "Police Station not found" });
+        }
+
+        // Prevent sensitive fields or empty/null string from overwriting existing profileImage
+        delete updates.password;
+        delete updates.role;
+        delete updates.token;
+
+        if (
+            updates.profileImage === undefined ||
+            updates.profileImage === null ||
+            updates.profileImage === 'null' ||
+            updates.profileImage === 'undefined' ||
+            String(updates.profileImage).trim() === ''
+        ) {
+            delete updates.profileImage;
+        }
+
+        // Extract uploaded file from req.files (Multer .fields) or req.file (Multer .single)
+        let uploadedFile = null;
+        if (req.files && req.files.profileImage && req.files.profileImage[0]) {
+            uploadedFile = req.files.profileImage[0];
+        } else if (req.file) {
+            uploadedFile = req.file;
+        }
+
+        if (uploadedFile) {
+            // Delete old profile image from disk if it exists
+            if (currentStation.profileImage) {
+                deleteFile(currentStation.profileImage);
+            }
+            updates.profileImage = `/uploads/police_stations/${uploadedFile.filename}`;
+        }
+
+        // Handle location object if lat/lng are sent as flat keys in FormData
+        if (updates.lat !== undefined && updates.lng !== undefined) {
+            updates.location = {
+                lat: Number(updates.lat) || 0,
+                lng: Number(updates.lng) || 0
+            };
+        }
+
+        const station = await PoliceStation.findByIdAndUpdate(
+            stationId,
+            { $set: updates },
+            { new: true, runValidators: true }
+        );
+
+        const activeStaff = await PoliceStaff.countDocuments({ stationId, isActive: true });
+
+        return res.status(200).json({
+            success: true,
+            message: "Profile Updated",
+            data: {
+                ...station._doc,
+                activeStaffCount: activeStaff
+            }
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
 };
+
  
  
 const getCaseHistory = async (req, res) => {
