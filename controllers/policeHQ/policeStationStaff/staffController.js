@@ -160,6 +160,10 @@ const getDetailedProfile = async (req, res) => {
                 fullName: staff.fullName,
                 rank: staff.rank,
                 badgeId: staff.badgeId,
+                status: staff.status, // 'On Duty', 'Off Duty', 'On Leave'
+                shift: staff.shift,
+                lastCheckIn: staff.lastCheckIn,
+                lastCheckOut: staff.lastCheckOut,
                 stationName: staff.stationId?.stationName || "Assigned Station",
                 joiningDate: staff.createdAt,
                 stats: {
@@ -173,6 +177,7 @@ const getDetailedProfile = async (req, res) => {
         res.status(500).json({ message: error.message }); 
     }
 };
+
  
 // --- PROFILE SETTINGS (Screens 8, 9) ---
  
@@ -214,20 +219,33 @@ const submitLeave = async (req, res) => {
 };
  
 /**
- * 1. SHIFT CHECK-IN (On-Duty Activation)
- * Figma Link: Screen 37 (Shift Check-in tracking & On Duty active timing update)
+ * 1A. SHIFT CHECK-IN (On-Duty Activation)
+ * Endpoint: POST /policeStationStaff/staff/shift/check-in
  */
 const checkInShift = async (req, res) => {
     try {
         const staffId = req.user.id;
+        const { shift } = req.body || {};
 
-        // Set status to On Duty and record current timestamp as lastCheckIn
+        const currentStaff = await PoliceStaff.findById(staffId);
+        if (!currentStaff) {
+            return res.status(404).json({ success: false, message: "Officer profile not found." });
+        }
+
+        // Default to Shift A if officer was Off Duty and didn't pass a specific shift
+        const allowedShifts = ['Shift A (08:00 - 16:00)', 'Shift B (16:00 - 00:00)', 'Night Shift'];
+        const activeShift = (shift && allowedShifts.includes(shift))
+            ? shift
+            : (currentStaff.shift && currentStaff.shift !== 'Off Duty' ? currentStaff.shift : 'Shift A (08:00 - 16:00)');
+
+        const now = new Date();
         const updatedStaff = await PoliceStaff.findByIdAndUpdate(
             staffId,
             {
                 $set: {
                     status: 'On Duty',
-                    lastCheckIn: Date.now()
+                    shift: activeShift,
+                    lastCheckIn: now
                 }
             },
             { new: true }
@@ -235,17 +253,71 @@ const checkInShift = async (req, res) => {
 
         res.json({
             success: true,
-            message: "Shift Checked-in successfully",
+            message: "Shift Checked-in successfully. You are now On Duty.",
             data: {
                 fullName: updatedStaff.fullName,
                 status: updatedStaff.status,
-                lastCheckIn: updatedStaff.lastCheckIn
+                shift: updatedStaff.shift,
+                lastCheckIn: updatedStaff.lastCheckIn,
+                checkInTimeFormatted: moment(now).format('hh:mm A')
             }
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
+/**
+ * 1B. SHIFT CHECK-OUT (Off-Duty Deactivation)
+ * Endpoint: POST /policeStationStaff/staff/shift/check-out
+ */
+const checkOutShift = async (req, res) => {
+    try {
+        const staffId = req.user.id;
+
+        const currentStaff = await PoliceStaff.findById(staffId);
+        if (!currentStaff) {
+            return res.status(404).json({ success: false, message: "Officer profile not found." });
+        }
+
+        if (currentStaff.status === 'Off Duty') {
+            return res.status(400).json({ 
+                success: false, 
+                message: "You are already Checked-Out (Off Duty)." 
+            });
+        }
+
+        const now = new Date();
+        const updatedStaff = await PoliceStaff.findByIdAndUpdate(
+            staffId,
+            {
+                $set: {
+                    status: 'Off Duty',
+                    shift: 'Off Duty',
+                    lastCheckOut: now
+                }
+            },
+            { new: true }
+        );
+
+        res.json({
+            success: true,
+            message: "Shift Checked-out successfully. You are now Off Duty.",
+            data: {
+                fullName: updatedStaff.fullName,
+                status: updatedStaff.status,
+                shift: updatedStaff.shift,
+                lastCheckIn: updatedStaff.lastCheckIn,
+                lastCheckOut: updatedStaff.lastCheckOut,
+                checkOutTimeFormatted: moment(now).format('hh:mm A')
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+
 
 /**
  * 2. SUBMIT ROSTER REQUEST (Leave, Present, Shift Change, Overtime)
@@ -574,7 +646,7 @@ module.exports = {
     changePassword,
     submitLeave,
 
-    checkInShift,
+    checkInShift,checkOutShift,
     submitRosterRequest,
     closeCaseWithReport,updateStaffCaseStatus ,addStaffCaseEvidence,getStaffCaseHistory,
     getStaffNotifications,

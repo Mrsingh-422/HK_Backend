@@ -12,7 +12,7 @@ const {
     getDetailedProfile,
     updateProfile,
     changePassword,
-    checkInShift,
+    checkInShift,checkOutShift,
     submitRosterRequest,
     closeCaseWithReport,
     updateStaffCaseStatus,
@@ -28,6 +28,7 @@ router.use(protect('police-staff'));
 
 /** SHIFT & ROSTER REQUEST **/
 router.post('/shift/check-in', checkInShift);
+router.post('/shift/check-out', checkOutShift);
 router.post('/leave/request', policeStaffUploads, submitRosterRequest); // 👈 Handles Leave, Present & Shift Change with attachment
 
 /** DASHBOARD & PROFILE **/
