@@ -402,16 +402,25 @@ const getRosterRequests = async (req, res) => {
 };
 
 /**
- * 4. MANAGE ROSTER REQUEST (APPROVE / REJECT WITH DETAIL SELECTION)
- * Figma Link: Screen 10 (Leave request accepted modal) & Screen 31 (Reject Request Reason list)
+ * 4. MANAGE ROSTER REQUEST (APPROVE / REJECT WITH AUTO-DUPLICATE CLEANUP)
+ * Endpoint: PUT /policeStation/station/roster-requests/:id/manage
  */
 const manageRosterRequest = async (req, res) => {
     try {
         const { id } = req.params;
         const { status, rejectionReason } = req.body;
 
+        if (!['Approved', 'Rejected'].includes(status)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: "Invalid status. Allowed values: 'Approved' or 'Rejected'." 
+            });
+        }
+
         const request = await LeaveRequest.findById(id);
-        if (!request) return res.status(404).json({ success: false, message: "Request not found" });
+        if (!request) {
+            return res.status(404).json({ success: false, message: "Request not found" });
+        }
 
         request.status = status;
         if (status === 'Rejected') {
@@ -419,7 +428,7 @@ const manageRosterRequest = async (req, res) => {
         }
         await request.save();
 
-        // FIX: Extract raw ObjectId safely whether staffId is populated or not
+        // Extract raw ObjectId safely whether staffId is populated or not
         const targetStaffId = request.staffId?._id ? request.staffId._id : request.staffId;
 
         if (status === 'Approved' && targetStaffId) {
@@ -427,13 +436,31 @@ const manageRosterRequest = async (req, res) => {
             await PoliceStaff.findByIdAndUpdate(targetStaffId, { status: statusToSet });
         }
 
-        res.json({
+        // Auto-clean any accidental duplicate Pending requests for the same officer & overlapping dates
+        let duplicatesRemoved = 0;
+        if (targetStaffId && request.startDate && request.endDate) {
+            const reqStart = moment(request.startDate).startOf('day').toDate();
+            const reqEnd = moment(request.endDate).endOf('day').toDate();
+
+            const cleanupResult = await LeaveRequest.deleteMany({
+                _id: { $ne: request._id },
+                staffId: targetStaffId,
+                requestType: request.requestType,
+                status: 'Pending',
+                startDate: { $lte: reqEnd },
+                endDate: { $gte: reqStart }
+            });
+            duplicatesRemoved = cleanupResult.deletedCount || 0;
+        }
+
+        return res.status(200).json({
             success: true,
-            message: `Roster request ${request.requestType} marked as ${status}`,
+            message: `Roster request ${request.requestType} marked as ${status}` + (duplicatesRemoved > 0 ? ` (${duplicatesRemoved} duplicate pending request(s) auto-cleaned).` : ""),
+            duplicatesRemoved,
             data: request
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
