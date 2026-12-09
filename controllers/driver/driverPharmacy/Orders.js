@@ -8,6 +8,9 @@ const MedicineInventory = require('../../../models/MedicineInventory');
 const NoShowConfig = require('../../../models/NoShowConfig');
 const { sendPushNotification } = require('../../../utils/notification');
 const { verifyFirebasePhoneToken } = require('../../../utils/firebaseAuthHelper');
+const EmergencyContact = require('../../../models/EmergencyContact');
+const Footer = require('../../../models/Footer');
+const { sendEmailOTP } = require('../../../utils/emailService');
 
 
 
@@ -15,19 +18,38 @@ const { verifyFirebasePhoneToken } = require('../../../utils/firebaseAuthHelper'
 // 1. AUTHENTICATION & PASSWORD OPERATIONS
 // ==========================================
 
-// Forgot Password - Send OTP (Figma Screen 11, 12)
+// Forgot Password - Send Dynamic 6-Digit OTP via Brevo (Figma Screen 11, 12)
 const forgotPassword = async (req, res) => {
     try {
         const { email } = req.body;
-        const driver = await Driver.findOne({ username: email, vendorType: 'Pharmacy' });
-        if (!driver) return res.status(404).json({ message: "Pharmacy driver account not found" });
+        if (!email) {
+            return res.status(400).json({ success: false, message: "Registered email/username is required" });
+        }
 
-        driver.token = "1111"; // Static OTP
+        const driver = await Driver.findOne({ username: email.trim(), vendorType: 'Pharmacy' });
+        if (!driver) {
+            return res.status(404).json({ success: false, message: "Pharmacy driver account not found" });
+        }
+
+        // Generate dynamic 6-digit OTP
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        driver.token = otp;
         await driver.save();
 
-        res.json({ success: true, message: "OTP sent to your registered email", debugOtp: "1111" });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        if (email.includes('@')) {
+            await sendEmailOTP(email.trim(), otp);
+        }
+
+        res.json({
+            success: true,
+            message: "OTP sent to your registered email",
+            debugOtp: process.env.NODE_ENV === 'production' ? undefined : otp
+        });
+    } catch (error) { 
+        res.status(500).json({ success: false, message: error.message }); 
+    }
 };
+
 
 // Verify Forgot Password OTP (Figma Screen 11)
 const verifyForgotOtp = async (req, res) => {
@@ -407,15 +429,26 @@ const returnOrder = async (req, res) => {
     }
 };
 
-// Support/Contact Admin Config (Figma Screen 10)
+// Dynamic Support/Contact Admin Config from Database (Figma Screen 10)
 const getAdminContact = async (req, res) => {
-    res.json({
-        success: true,
-        data: {
-            phone: "+91 9876543210",
-            email: "help@gmail.com"
-        }
-    });
+    try {
+        const emergencyContact = await EmergencyContact.findOne().sort({ createdAt: -1 }).lean();
+        const footerConfig = await Footer.findOne().lean();
+
+        const supportPhone = emergencyContact?.contactOne || footerConfig?.phones?.[0] || "+91 9876543210";
+        const supportEmail = emergencyContact?.email || footerConfig?.emails?.[0] || "help@healthkangaroo.com";
+
+        res.json({
+            success: true,
+            data: {
+                phone: supportPhone,
+                contactTwo: emergencyContact?.contactTwo || footerConfig?.phones?.[1] || null,
+                email: supportEmail
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
 
 // REASSIGN PHARMACY ORDER DUE TO EMERGENCY (With Pharmacy Vendor Push Alert)

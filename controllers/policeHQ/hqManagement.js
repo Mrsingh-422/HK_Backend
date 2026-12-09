@@ -2,8 +2,9 @@ const PoliceStation = require('../../models/PoliceStation');
 const PoliceCase = require('../../models/PoliceCase');
 const PoliceHQ = require('../../models/PoliceHQ');
 const PoliceContent = require('../../models/PoliceContent');
+const PoliceNotification = require('../../models/PoliceNotification');
 
-const { getDistance } = require('../../utils/helpers'); // 👈 Direct helper import
+const { getDistance } = require('../../utils/helpers');
 
 // Assume a Notification model exists based on Screens 21/22
 // const Notification = require('../../models/Notification');
@@ -129,37 +130,52 @@ const getFilteredCases = async (req, res) => {
     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };
  
-// Assign Case to Station (Screen 20)
-// const assignCase = async (req, res) => {
-//     try {
-//         const { caseId, stationId } = req.body;
-//         const updatedCase = await PoliceCase.findByIdAndUpdate(
-//             caseId,
-//             { stationId, status: 'Fresh' }, // Still Fresh but now assigned
-//             { new: true }
-//         );
-//         res.json({ success: true, message: "Case Assigned to Station Successfully" });
-//     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
-// };
- 
 
- 
-// --- 5. NOTIFICATIONS (Screens 21, 22) ---
+// --- 5. NOTIFICATIONS (Screens 21, 22 - Live Database Integration) ---
 // Note: This logic depends on having a Notification model.
 // If you don't have one, you'll need to create it.
 const getNotifications = async (req, res) => {
     try {
-        // Mock logic/placeholder
-        // const notifications = await Notification.find({ recipientId: req.user.id });
-        res.json({ success: true, message: "Notifications fetched", data: [] });
-    } catch (error) { res.status(500).json({ success: false, message: error.message }); }
+        const hqId = req.user.id;
+
+        const notifications = await PoliceNotification.find({
+            recipientId: hqId,
+            recipientRole: 'Police-HQ'
+        }).sort({ createdAt: -1 });
+
+        const unreadCount = await PoliceNotification.countDocuments({
+            recipientId: hqId,
+            recipientRole: 'Police-HQ',
+            isRead: false
+        });
+
+        res.json({
+            success: true,
+            message: "Notifications fetched",
+            unreadCount,
+            count: notifications.length,
+            data: notifications
+        });
+    } catch (error) { 
+        res.status(500).json({ success: false, message: error.message }); 
+    }
 };
  
 const deleteNotification = async (req, res) => {
     try {
-        // await Notification.findByIdAndDelete(req.params.id);
+        const deleted = await PoliceNotification.findOneAndDelete({
+            _id: req.params.id,
+            recipientId: req.user.id
+        });
+
+        if (!deleted) {
+            return res.status(404).json({ success: false, message: "Notification not found" });
+        }
+
         res.json({ success: true, message: "Notification removed" });
-    } catch (error) { res.status(500).json({ success: false, message: error.message }); }
+    } catch (error) { 
+        res.status(500).json({ success: false, message: error.message }); 
+    }
 };
  
 /**
@@ -694,12 +710,19 @@ const updateLegalProgress = async (req, res) => {
  */
 const markAllNotificationsRead = async (req, res) => {
     try {
-        // Agar aapke paas Notification model hai toh use update karein:
-        // await Notification.updateMany({ recipientId: req.user.id, isRead: false }, { $set: { isRead: true } });
+        const result = await PoliceNotification.updateMany(
+            {
+                recipientId: req.user.id,
+                recipientRole: 'Police-HQ',
+                isRead: false
+            },
+            { $set: { isRead: true } }
+        );
         
         res.json({
             success: true,
-            message: "All notifications marked as read successfully"
+            message: "All notifications marked as read successfully",
+            updatedCount: result.modifiedCount || 0
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });

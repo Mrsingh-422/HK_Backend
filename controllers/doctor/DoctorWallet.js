@@ -9,20 +9,24 @@ const mongoose = require('mongoose');
 const { calculateAdminCommission } = require('../../utils/policyHelper');
 
 
-// @desc    Calculate Hospital Balances with Accurate Early Discharge & Refund Deductions
-const calculateHospitalBalances = async (hospitalId) => {
+// @desc    Calculate Independent Doctor Balances (Excludes Hospital Bookings, Handles COD & Compensations)
+const calculateVendorBalances = async (doctorId) => {
     const sevenDaysAgo = moment().subtract(7, 'days').toDate();
-    const hospitalObjId = new mongoose.Types.ObjectId(hospitalId);
+    const docObjId = new mongoose.Types.ObjectId(doctorId);
 
     const [completedAppointments, compensatedAppointments] = await Promise.all([
         Appointment.find({
-            hospitalId: hospitalObjId,
+            doctorId: docObjId,
+            hospitalId: null,
+            bookingType: 'Appointment',
             status: 'Completed'
         }).select('totalAmount pricingBreakdown paymentMethod paymentStatus subscriptionDetails updatedAt').lean(),
 
         Appointment.find({
-            hospitalId: hospitalObjId,
-            status: { $in: ['Cancelled-By-User', 'Cancelled-By-Hospital', 'No-Show'] },
+            doctorId: docObjId,
+            hospitalId: null,
+            bookingType: 'Appointment',
+            status: { $in: ['Cancelled-By-User', 'Cancelled-By-Doctor', 'No-Show'] },
             $or: [
                 { 'pricingBreakdown.cancellationFeeApplied': { $gt: 0 } },
                 { 'pricingBreakdown.noShowFeeApplied': { $gt: 0 } }
@@ -38,23 +42,26 @@ const calculateHospitalBalances = async (hospitalId) => {
 
     for (let appt of completedAppointments) {
         const isSub = appt.subscriptionDetails?.isSubscriptionApplied === true;
-        const refundGiven = Number(appt.pricingBreakdown?.unusedDaysRefund || appt.pricingBreakdown?.refundDueToUser || 0);
-        const bookedGross = isSub ? Number(appt.pricingBreakdown?.originalBaseFee || 0) : Number(appt.totalAmount || 0);
-        const effectiveGross = Math.max(0, bookedGross - refundGiven);
+        const effectiveGross = isSub 
+            ? Number(appt.pricingBreakdown?.originalBaseFee || 0) 
+            : Number(appt.totalAmount || 0);
 
         grossEarnings += effectiveGross;
 
-        const { netVendorAmount, adminCutoff } = await calculateAdminCommission('Hospital', effectiveGross);
+        const { netVendorAmount, adminCutoff } = await calculateAdminCommission('Doctor', effectiveGross);
         adminCommissionDeducted += adminCutoff;
 
         let effectiveVendorCredit = 0;
 
-        const isCounterCashOrCod = appt.paymentMethod === 'COD' || 
-                                   appt.paymentMethod === 'Cash' || 
-                                   String(appt.paymentMethod).toUpperCase() === 'CASH' ||
-                                   String(appt.paymentMethod).toUpperCase() === 'COD';
+        const isCashOrCod = appt.paymentMethod === 'COD' || 
+                            appt.paymentMethod === 'Cash' || 
+                            String(appt.paymentMethod).toUpperCase() === 'CASH' ||
+                            String(appt.paymentMethod).toUpperCase() === 'COD';
 
-        if (isCounterCashOrCod) {
+        // If subscription applied, platform credits full netVendorAmount; if COD/Cash, deduct platform cutoff
+        if (isSub) {
+            effectiveVendorCredit = netVendorAmount;
+        } else if (isCashOrCod) {
             effectiveVendorCredit = -adminCutoff;
         } else {
             effectiveVendorCredit = netVendorAmount;
@@ -84,8 +91,8 @@ const calculateHospitalBalances = async (hospitalId) => {
     const totalWithdrawalsQuery = await WithdrawalRequest.aggregate([
         {
             $match: {
-                vendorId: hospitalObjId,
-                vendorModel: 'Hospital',
+                vendorId: docObjId,
+                vendorModel: 'Doctor',
                 status: { $in: ['Pending', 'Approved'] }
             }
         },
@@ -93,7 +100,7 @@ const calculateHospitalBalances = async (hospitalId) => {
     ]);
     const totalWithdrawals = totalWithdrawalsQuery[0]?.total || 0;
 
-    const commissionConfig = await AdminCommissionConfig.findOne({ vendorType: 'Hospital', isActive: true }).lean();
+    const commissionConfig = await AdminCommissionConfig.findOne({ vendorType: 'Doctor', isActive: true }).lean();
 
     return {
         grossEarnings,

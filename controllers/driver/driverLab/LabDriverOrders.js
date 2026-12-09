@@ -11,6 +11,9 @@ const ProfileUpdateRequest = require('../../../models/ProfileUpdateRequest'); //
 const { deleteFile } = require('../../../utils/fileHandler');
 const { sendPushNotification } = require('../../../utils/notification');
 const { verifyFirebasePhoneToken } = require('../../../utils/firebaseAuthHelper');
+const EmergencyContact = require('../../../models/EmergencyContact');
+const Footer = require('../../../models/Footer');
+const { sendEmailOTP } = require('../../../utils/emailService');
 
 // Razorpay Utilities integration
 const { createRazorpayOrder, verifyRazorpaySignature, fetchAndMapRazorpayPayment } = require('../../../utils/razorpay');
@@ -68,18 +71,37 @@ const recalculateBookingPrice = async (bookingId) => {
 // 1. AUTHENTICATION & PASSWORD OPERATIONS
 // ==========================================
 
-// Forgot Password - Send OTP (Figma Screen 10)
+// Forgot Password - Send Dynamic 6-Digit OTP via Brevo (Figma Screen 10)
 const forgotPassword = async (req, res) => {
     try {
         const { email } = req.body;
-        const driver = await Driver.findOne({ username: email, vendorType: 'Lab' });
-        if (!driver) return res.status(404).json({ message: "Phlebotomist account not found" });
+        if (!email) {
+            return res.status(400).json({ success: false, message: "Registered email/username is required" });
+        }
 
-        driver.token = "1111"; // Static OTP
+        const driver = await Driver.findOne({ username: email.trim(), vendorType: 'Lab' });
+        if (!driver) {
+            return res.status(404).json({ success: false, message: "Phlebotomist account not found" });
+        }
+
+        // Generate dynamic 6-digit OTP
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        driver.token = otp;
         await driver.save();
 
-        res.json({ success: true, message: "OTP sent to registered email", debugOtp: "1111" });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        // Dispatch real email if username is a valid email format
+        if (email.includes('@')) {
+            await sendEmailOTP(email.trim(), otp);
+        }
+
+        res.json({
+            success: true,
+            message: "OTP sent to registered email",
+            debugOtp: process.env.NODE_ENV === 'production' ? undefined : otp
+        });
+    } catch (error) { 
+        res.status(500).json({ success: false, message: error.message }); 
+    }
 };
 
 // Verify Forgot Password OTP (Figma Screen 10)
@@ -748,14 +770,26 @@ const appendItemsToBooking = async (req, res) => {
 
 
 // Support Config
+// Dynamic Support / Admin Contact Config from Database
 const getAdminContact = async (req, res) => {
-    res.json({
-        success: true,
-        data: {
-            phone: "+91 9876543210",
-            email: "help@gmail.com"
-        }
-    });
+    try {
+        const emergencyContact = await EmergencyContact.findOne().sort({ createdAt: -1 }).lean();
+        const footerConfig = await Footer.findOne().lean();
+
+        const supportPhone = emergencyContact?.contactOne || footerConfig?.phones?.[0] || "+91 9876543210";
+        const supportEmail = emergencyContact?.email || footerConfig?.emails?.[0] || "help@healthkangaroo.com";
+
+        res.json({
+            success: true,
+            data: {
+                phone: supportPhone,
+                contactTwo: emergencyContact?.contactTwo || footerConfig?.phones?.[1] || null,
+                email: supportEmail
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
 
 // @desc    Reassign Lab Order due to Driver Emergency (Blocks if blood sample is already in driver possession)
