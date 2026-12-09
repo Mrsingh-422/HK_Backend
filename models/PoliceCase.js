@@ -47,7 +47,9 @@ enum: [
             'Evidence Collection', 
             'Witness Statement', 
             'Suspect Apprehended', 
-            'Under Control'
+            'Under Control',
+            'Resolved',
+            'False Report'
         ],        
         default: 'Under Investigation'
     },

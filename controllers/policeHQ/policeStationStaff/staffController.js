@@ -3,8 +3,9 @@ const PoliceCase = require('../../../models/PoliceCase');
 const LeaveRequest = require('../../../models/LeaveRequest');
 const bcrypt = require('bcryptjs');
 const moment = require('moment'); // Required for "Running: X Days" logic
+const PoliceNotification = require('../../../models/PoliceNotification');
  
-// --- DASHBOARD (Screen 1) ---
+// --- DASHBOARD (Screen 1 - Includes Duty & Shift Status for Check-In/Check-Out Toggle) ---
 const getStaffDashboard = async (req, res) => {
     try {
         const staffId = req.user.id;
@@ -12,15 +13,15 @@ const getStaffDashboard = async (req, res) => {
         const stats = {
             fresh: await PoliceCase.countDocuments({ 
                 assignedStaff: staffId, 
-                status: { $in: ['Fresh', 'Pending'] } // 👈 Unified Query
+                status: { $in: ['Fresh', 'Pending'] }
             }),
             pending: await PoliceCase.countDocuments({ 
                 assignedStaff: staffId, 
-                status: { $in: ['Under Investigation', 'On Hold', 'Critical'] } // 👈 Unified Query
+                status: { $in: ['Under Investigation', 'On Hold', 'Critical'] }
             }),
             closed: await PoliceCase.countDocuments({ 
                 assignedStaff: staffId, 
-                status: { $in: ['Closed', 'Archived'] } // 👈 Unified Query
+                status: { $in: ['Closed', 'Archived'] }
             })
         };
 
@@ -30,6 +31,10 @@ const getStaffDashboard = async (req, res) => {
                 officerName: req.user.fullName,
                 badgeId: req.user.badgeId,
                 profileImage: req.user.profileImage,
+                status: req.user.status || 'On Duty', // 'On Duty', 'Off Duty', 'On Leave'
+                shift: req.user.shift || 'Shift A (08:00 - 16:00)',
+                lastCheckIn: req.user.lastCheckIn || null,
+                lastCheckOut: req.user.lastCheckOut || null,
                 stats
             }
         });
@@ -232,7 +237,7 @@ const checkInShift = async (req, res) => {
             return res.status(404).json({ success: false, message: "Officer profile not found." });
         }
 
-        // Default to Shift A if officer was Off Duty and didn't pass a specific shift
+        // Preserve officer's existing assigned shift (Shift A / Shift B / Night Shift) unless overridden
         const allowedShifts = ['Shift A (08:00 - 16:00)', 'Shift B (16:00 - 00:00)', 'Night Shift'];
         const activeShift = (shift && allowedShifts.includes(shift))
             ? shift
@@ -268,7 +273,7 @@ const checkInShift = async (req, res) => {
 };
 
 /**
- * 1B. SHIFT CHECK-OUT (Off-Duty Deactivation)
+ * 1B. SHIFT CHECK-OUT (Off-Duty Deactivation - Preserves Assigned Shift for Next Day)
  * Endpoint: POST /policeStationStaff/staff/shift/check-out
  */
 const checkOutShift = async (req, res) => {
@@ -288,12 +293,12 @@ const checkOutShift = async (req, res) => {
         }
 
         const now = new Date();
+        // Set status to 'Off Duty' while keeping 'shift' intact so the officer does not lose their Shift A/B assignment
         const updatedStaff = await PoliceStaff.findByIdAndUpdate(
             staffId,
             {
                 $set: {
                     status: 'Off Duty',
-                    shift: 'Off Duty',
                     lastCheckOut: now
                 }
             },
@@ -316,6 +321,7 @@ const checkOutShift = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 
 
@@ -586,17 +592,60 @@ const getStaffCaseHistory = async (req, res) => {
 
 
 /**
- * 4. GET STAFF NOTIFICATIONS
- * Figma Link: Dashboard (Image 3) Notification Bell Click
+ * 2B. GET OFFICER'S OWN SUBMITTED LEAVE & ROSTER REQUESTS
+ * Endpoint: GET /policeStationStaff/staff/leave/my-requests
+ */
+const getMyRosterRequests = async (req, res) => {
+    try {
+        const staffId = req.user.id;
+        const { status, requestType } = req.query;
+
+        const query = { staffId };
+        if (status && status !== 'All') {
+            query.status = status; // 'Pending', 'Approved', 'Rejected'
+        }
+        if (requestType && requestType !== 'All') {
+            query.requestType = requestType; // 'Leave', 'Shift Change', 'Present', 'Overtime'
+        }
+
+        const requests = await LeaveRequest.find(query)
+            .sort({ createdAt: -1 });
+
+        res.json({
+            success: true,
+            count: requests.length,
+            data: requests
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+/**
+ * 4. GET STAFF NOTIFICATIONS (Connected to PoliceNotification Collection)
+ * Endpoint: GET /policeStationStaff/staff/notifications
  */
 const getStaffNotifications = async (req, res) => {
     try {
-        // Agar aapke database me notification schema ho:
-        // const list = await Notification.find({ recipientId: req.user.id }).sort({ createdAt: -1 });
+        const staffId = req.user.id;
+
+        const list = await PoliceNotification.find({
+            recipientId: staffId,
+            recipientRole: 'Police-Staff'
+        }).sort({ createdAt: -1 });
+
+        const unreadCount = await PoliceNotification.countDocuments({
+            recipientId: staffId,
+            recipientRole: 'Police-Staff',
+            isRead: false
+        });
+
         res.json({
             success: true,
             message: "Notifications fetched successfully",
-            data: [] // Initial empty array matching Figma screens
+            unreadCount,
+            count: list.length,
+            data: list
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -605,13 +654,23 @@ const getStaffNotifications = async (req, res) => {
 
 /**
  * 5. MARK ALL STAFF NOTIFICATIONS AS READ
- * Figma Link: Today/Yesterday Notification Screen -> Mark all read button
+ * Endpoint: PUT /policeStationStaff/staff/notifications/mark-all-read
  */
 const markAllStaffNotificationsRead = async (req, res) => {
     try {
+        const result = await PoliceNotification.updateMany(
+            {
+                recipientId: req.user.id,
+                recipientRole: 'Police-Staff',
+                isRead: false
+            },
+            { $set: { isRead: true } }
+        );
+
         res.json({
             success: true,
-            message: "All notifications marked as read successfully"
+            message: "All notifications marked as read successfully",
+            updatedCount: result.modifiedCount || 0
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -620,10 +679,19 @@ const markAllStaffNotificationsRead = async (req, res) => {
 
 /**
  * 6. DELETE STAFF NOTIFICATION
- * Figma Link: Notification row -> Swipe Left delete trash bin click
+ * Endpoint: DELETE /policeStationStaff/staff/notifications/:id
  */
 const deleteStaffNotification = async (req, res) => {
     try {
+        const deleted = await PoliceNotification.findOneAndDelete({
+            _id: req.params.id,
+            recipientId: req.user.id
+        });
+
+        if (!deleted) {
+            return res.status(404).json({ success: false, message: "Notification not found" });
+        }
+
         res.json({
             success: true,
             message: "Notification deleted successfully"
@@ -649,6 +717,7 @@ module.exports = {
     checkInShift,checkOutShift,
     submitRosterRequest,
     closeCaseWithReport,updateStaffCaseStatus ,addStaffCaseEvidence,getStaffCaseHistory,
+    getMyRosterRequests,
     getStaffNotifications,
     markAllStaffNotificationsRead,
     deleteStaffNotification

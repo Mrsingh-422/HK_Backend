@@ -762,8 +762,9 @@ const getNearbyStationsForCase = async (req, res) => {
 
 
 /**
- * 1. GET DETAILED STAFF ROSTER BY SHIFTS
+ * 1. GET DETAILED STAFF ROSTER BY SHIFTS (Synced with Off-Duty Check-Out Status)
  * Figma Link: Screen 39 (14 On Duty, 4 On Leave counters & Shift A/B grouped layouts)
+ * Endpoint: GET /policeStation/station/staff-roster
  */
 const getStaffRosterDetailed = async (req, res) => {
     try {
@@ -772,7 +773,9 @@ const getStaffRosterDetailed = async (req, res) => {
         // Grouping logic for Figma Screen 39
         const shiftA = staff.filter(s => s.shift === 'Shift A (08:00 - 16:00)' && s.status === 'On Duty');
         const shiftB = staff.filter(s => s.shift === 'Shift B (16:00 - 00:00)' && s.status === 'On Duty');
-        const onLeaveOrOff = staff.filter(s => s.status === 'On Leave' || s.status === 'Suspended' || s.shift === 'Off Duty');
+        const onLeaveOrOff = staff.filter(
+            s => s.status === 'On Leave' || s.status === 'Off Duty' || s.status === 'Suspended' || s.shift === 'Off Duty'
+        );
 
         // Formatted shifts payload with check-in time representation
         const formatRosterMember = (member) => ({
@@ -780,8 +783,9 @@ const getStaffRosterDetailed = async (req, res) => {
             fullName: member.fullName,
             rank: member.rank,
             profileImage: member.profileImage,
-            status: member.status === 'On Leave' ? 'SICK LEAVE' : 'PRESENT',
-            checkInTime: member.lastCheckIn ? moment(member.lastCheckIn).format('hh:mm A') : "08:00 AM"
+            status: member.status === 'On Leave' ? 'SICK LEAVE' : (member.status === 'Off Duty' ? 'OFF DUTY' : 'PRESENT'),
+            checkInTime: member.lastCheckIn ? moment(member.lastCheckIn).format('hh:mm A') : "08:00 AM",
+            checkOutTime: member.lastCheckOut ? moment(member.lastCheckOut).format('hh:mm A') : null
         });
 
         res.json({
@@ -790,11 +794,11 @@ const getStaffRosterDetailed = async (req, res) => {
                 counts: {
                     onDuty: staff.filter(s => s.status === 'On Duty').length,
                     onLeave: staff.filter(s => s.status === 'On Leave').length,
-                    weeklyOff: staff.filter(s => s.shift === 'Off Duty').length
+                    weeklyOff: staff.filter(s => s.status === 'Off Duty' || s.shift === 'Off Duty').length
                 },
                 shifts: {
                     shiftA: shiftA.map(formatRosterMember),
-                    shiftB: shiftB.map(m => ({ ...formatRosterMember(m), status: 'SCHEDULED' })), // Upcoming is scheduled
+                    shiftB: shiftB.map(m => ({ ...formatRosterMember(m), status: 'SCHEDULED' })),
                     onLeaveOrOff: onLeaveOrOff.map(m => ({
                         ...formatRosterMember(m),
                         status: m.status === 'On Leave' ? 'SICK LEAVE' : 'OFF DUTY'
