@@ -3,19 +3,32 @@ const FireStaff = require('../../../models/FireStaff');
 const FireVehicle = require('../../../models/FireVehicle');
 const bcrypt = require('bcryptjs');
 const FireStation = require('../../../models/FireStation');
-const FireEquipment = require('../../../models/FireEquipment'); // Added for Equipment logic
+const FireEquipment = require('../../../models/FireEquipment');
 const FireNotification = require('../../../models/FireNotification');
-const { getDistance } = require('../../../utils/helpers'); // Distance calculation helper
-const { deleteFile } = require('../../../utils/fileHandler'); // File deletion helper
+const { getDistance } = require('../../../utils/helpers');
+const { deleteFile } = require('../../../utils/fileHandler');
+const mongoose = require('mongoose');
+const moment = require('moment');
+const FireAttendance = require('../../../models/FireAttendance');
 
 
-// 1. STATION DASHBOARD STATS (Figma Screen 33 - Station Home)
+// 1. STATION DASHBOARD STATS (Dynamic Earnings & Case Counts - Figma Screen 33)
 const getStationDashboard = async (req, res) => {
     try {
         const stationId = req.user.id;
-        const newAlerts = await FireCase.countDocuments({ stationId, status: 'Fresh' });
-        const ongoing = await FireCase.countDocuments({ stationId, status: { $in: ['Pending', 'Under Control', 'Critical'] } });
-        const resolved = await FireCase.countDocuments({ stationId, status: 'Closed' });
+        const stationObjId = new mongoose.Types.ObjectId(stationId);
+
+        const [newAlerts, ongoing, resolved, earningsAgg] = await Promise.all([
+            FireCase.countDocuments({ stationId, status: 'Fresh' }),
+            FireCase.countDocuments({ stationId, status: { $in: ['Pending', 'Under Control', 'Critical', 'On the way', 'Arriving Soon'] } }),
+            FireCase.countDocuments({ stationId, status: 'Closed' }),
+            FireCase.aggregate([
+                { $match: { stationId: stationObjId, status: 'Closed' } },
+                { $group: { _id: null, total: { $sum: "$earnings" } } }
+            ])
+        ]);
+
+        const totalEarningsVal = earningsAgg[0]?.total || 0;
 
         res.json({
             success: true,
@@ -23,10 +36,12 @@ const getStationDashboard = async (req, res) => {
                 newFireAlerts: newAlerts,
                 ongoingOperations: ongoing,
                 resolvedIncidents: resolved,
-                totalEarnings: "42,000" 
+                totalEarnings: totalEarningsVal.toLocaleString('en-IN')
             }
         });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+    } catch (error) { 
+        res.status(500).json({ message: error.message }); 
+    }
 };
 
 // 2. INCIDENT MANAGEMENT
@@ -447,7 +462,7 @@ const deleteStaff = async (req, res) => {
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
-// ADDON: OFFICER PROFILE STATS (Figma Screen 93)
+// ADDON: OFFICER PROFILE STATS (Real Fire Cases & Attendance Logs - Figma Screen 93)
 const getStaffProfileDetails = async (req, res) => {
     try {
         const { id } = req.params;
@@ -455,24 +470,45 @@ const getStaffProfileDetails = async (req, res) => {
         
         if (!staff) return res.status(404).json({ message: "Staff not found" });
 
+        // Fetch real active cases count, recent cases, and recent check-in logs
+        const [activeCasesCount, recentCases, recentAttendances] = await Promise.all([
+            FireCase.countDocuments({ assignedStaff: staff._id, status: { $nin: ['Closed', 'Archived'] } }),
+            FireCase.find({ assignedStaff: staff._id }).select('caseNo fireType updatedAt').sort({ updatedAt: -1 }).limit(3).lean(),
+            FireAttendance.find({ staffId: staff._id }).select('checkIn shift createdAt').sort({ createdAt: -1 }).limit(2).lean()
+        ]);
+
+        const recentActivity = [
+            ...recentCases.map(c => ({
+                title: `Incident #${c.caseNo} (${c.fireType || 'Fire'})`,
+                time: moment(c.updatedAt).calendar()
+            })),
+            ...recentAttendances.map(a => ({
+                title: `Shift Check-in (${a.shift || 'Day'})`,
+                time: moment(a.checkIn || a.createdAt).calendar()
+            }))
+        ].slice(0, 5);
+
+        const attendancePct = staff.attendancePercentage || staff.attendance || 96;
+        const formattedJoiningDate = staff.joiningDate 
+            ? moment(staff.joiningDate).format('DD MMM YYYY') 
+            : moment(staff.createdAt).format('DD MMM YYYY');
+
         res.json({
             success: true,
             data: {
                 profile: staff,
                 stats: {
-                    casesAssigned: "12 Active", // Figma Screen 93
-                    attendance: "96%",          // Figma Screen 93
-                    joiningDate: staff.joiningDate || "14 Aug 2018",
+                    casesAssigned: `${activeCasesCount} Active`,
+                    attendance: `${attendancePct}%`,
+                    joiningDate: formattedJoiningDate,
                     station: staff.stationId?.stationName || "N/A"
                 },
-                recentActivity: [
-                    { title: "Filled FIR #2024-892", time: "Today, 10:30 AM" },
-                    { title: "Shift Check-in", time: "Today, 07:55 AM" },
-                    { title: "Patrol: Sector 4", time: "Yesterday, 04:15 PM" }
-                ]
+                recentActivity
             }
         });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+    } catch (error) { 
+        res.status(500).json({ message: error.message }); 
+    }
 };
 
 const addSupportingStation = async (req, res) => {

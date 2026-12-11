@@ -84,17 +84,14 @@ const getHealthStats = async (req, res) => {
     }
 };
 
-// 3. GET DASHBOARD SUMMARY (Casting bug also resolved here for aggregate)
+// 3. GET DASHBOARD SUMMARY (With Dynamic Health Score Calculation)
 const getDashboardSummary = async (req, res) => {
     try {
         const types = ['Heart rate', 'Steps', 'Calories', 'Blood Pressure'];
         let summary = {};
         const todayStart = moment().startOf('day').toDate();
-
-        // Casting Fix: string userId to ObjectId
         const userIdObj = new mongoose.Types.ObjectId(req.user.id);
 
-        // Calculate Weekly steps progress vs last week
         const currentWeekSteps = await HealthData.aggregate([
             { $match: { userId: userIdObj, type: 'Steps', date: { $gte: moment().startOf('week').toDate() } } },
             { $group: { _id: null, total: { $sum: "$numericValue" } } }
@@ -116,16 +113,16 @@ const getDashboardSummary = async (req, res) => {
         const prev = lastWeekSteps[0]?.total || 0;
         const progress = prev === 0 ? 0 : (((curr - prev) / prev) * 100).toFixed(1);
 
-        // Fetch latest reading for each parameter type
         for (let type of types) {
             const latest = await HealthData.findOne({ userId: req.user.id, type }).sort({ date: -1 });
             summary[type] = latest;
         }
 
-        // Today's Activity Calculations
-        const todayStepsDocs = await HealthData.find({ userId: req.user.id, type: 'Steps', date: { $gte: todayStart } });
-        const todayCalDocs = await HealthData.find({ userId: req.user.id, type: 'Calories', date: { $gte: todayStart } });
-        const todayHRDocs = await HealthData.find({ userId: req.user.id, type: 'Heart rate', date: { $gte: todayStart } });
+        const [todayStepsDocs, todayCalDocs, todayHRDocs] = await Promise.all([
+            HealthData.find({ userId: req.user.id, type: 'Steps', date: { $gte: todayStart } }),
+            HealthData.find({ userId: req.user.id, type: 'Calories', date: { $gte: todayStart } }),
+            HealthData.find({ userId: req.user.id, type: 'Heart rate', date: { $gte: todayStart } })
+        ]);
 
         const stepsSum = todayStepsDocs.reduce((sum, doc) => sum + (doc.numericValue || 0), 0);
         const caloriesSum = todayCalDocs.reduce((sum, doc) => sum + (doc.numericValue || 0), 0);
@@ -134,17 +131,34 @@ const getDashboardSummary = async (req, res) => {
         if (todayHRDocs.length > 0) {
             const hrSum = todayHRDocs.reduce((sum, doc) => sum + (doc.numericValue || 0), 0);
             avgHR = Math.round(hrSum / todayHRDocs.length);
+        } else if (summary['Heart rate']) {
+            avgHR = parseFloat(summary['Heart rate'].value) || 0;
         }
+
+        // Dynamic Health Score Calculation (Base 65 + up to 35 points based on steps, heart rate & vitals)
+        let dynamicHealthScore = 65;
+        if (stepsSum > 0) {
+            dynamicHealthScore += Math.min(20, Math.round((stepsSum / 8000) * 20));
+        }
+        if (avgHR >= 60 && avgHR <= 100) {
+            dynamicHealthScore += 10;
+        } else if (avgHR > 0) {
+            dynamicHealthScore += 5;
+        }
+        if (summary['Blood Pressure']) {
+            dynamicHealthScore += 5;
+        }
+        dynamicHealthScore = Math.min(100, dynamicHealthScore);
 
         res.json({ 
             success: true, 
-            healthScore: 82, 
+            healthScore: dynamicHealthScore, 
             weeklyProgress: `${progress > 0 ? '+' : ''}${progress}%`,
             todayActivity: {
                 stepsWalked: stepsSum,
                 caloriesBurned: caloriesSum,
-                avgHeartRate: avgHR || (summary['Heart rate'] ? parseFloat(summary['Heart rate'].value) : 0),
-                activeMinutes: Math.round(stepsSum / 180) // Dynamic conversion ratio
+                avgHeartRate: avgHR,
+                activeMinutes: Math.round(stepsSum / 180)
             },
             data: summary 
         });
@@ -153,6 +167,61 @@ const getDashboardSummary = async (req, res) => {
     }
 };
 
+// 6. MEALS & CALORIE BREAKDOWN (With Dynamic Activity Burn from Steps & Logs)
+const getCalorieBreakdown = async (req, res) => {
+    try {
+        const today = moment().startOf('day').toDate();
+        const [calorieRecords, stepRecords] = await Promise.all([
+            HealthData.find({ userId: req.user.id, type: 'Calories', date: { $gte: today } }),
+            HealthData.find({ userId: req.user.id, type: 'Steps', date: { $gte: today } })
+        ]);
+
+        let breakdown = { Breakfast: 0, Lunch: 0, Dinner: 0, Snacks: 0 };
+        let totalConsumed = 0;
+        let loggedWorkoutBurn = 0;
+
+        calorieRecords.forEach(r => {
+            const numVal = Number(r.numericValue) || 0;
+            if (r.note && typeof r.note === 'string' && r.note.trim().startsWith('{')) {
+                try {
+                    const details = JSON.parse(r.note);
+                    if (details && breakdown[details.mealType] !== undefined) {
+                        breakdown[details.mealType] += numVal;
+                        totalConsumed += numVal;
+                    } else {
+                        totalConsumed += numVal;
+                    }
+                } catch (e) { 
+                    totalConsumed += numVal; 
+                }
+            } else {
+                // Non-meal direct calorie logs count towards workout/activity burn
+                loggedWorkoutBurn += numVal;
+            }
+        });
+
+        const totalStepsToday = stepRecords.reduce((sum, doc) => sum + (doc.numericValue || 0), 0);
+        const walkingBurn = Math.round(totalStepsToday * 0.04); // ~40 kcal per 1000 steps
+        const runningBurn = totalStepsToday > 5000 ? Math.round((totalStepsToday - 5000) * 0.06) : 0;
+
+        res.json({
+            success: true,
+            data: {
+                totalConsumed,
+                goal: 2000,
+                percentage: Math.round((totalConsumed / 2000) * 100),
+                breakdown,
+                activityBurn: {
+                    walking: walkingBurn,
+                    running: runningBurn,
+                    workout: loggedWorkoutBurn
+                }
+            }
+        });
+    } catch (error) { 
+        res.status(500).json({ success: false, message: error.message }); 
+    }
+};
 // 4. GET PARAMETERS LOG LIST
 const getHealthHistory = async (req, res) => {
     try {
@@ -211,52 +280,6 @@ const addMeal = async (req, res) => {
     }
 };
 
-// 6. MEALS BREAKDOWNS (Safe Note Parsing & Numeric Fallback)
-const getCalorieBreakdown = async (req, res) => {
-    try {
-        const today = moment().startOf('day').toDate();
-        const records = await HealthData.find({
-            userId: req.user.id,
-            type: 'Calories',
-            date: { $gte: today }
-        });
-
-        let breakdown = { Breakfast: 0, Lunch: 0, Dinner: 0, Snacks: 0 };
-        let totalConsumed = 0;
-
-        records.forEach(r => {
-            const numVal = Number(r.numericValue) || 0;
-            if (r.note && typeof r.note === 'string' && r.note.trim().startsWith('{')) {
-                try {
-                    const details = JSON.parse(r.note);
-                    if (details && breakdown[details.mealType] !== undefined) {
-                        breakdown[details.mealType] += numVal;
-                        totalConsumed += numVal;
-                    } else {
-                        totalConsumed += numVal;
-                    }
-                } catch (e) { 
-                    totalConsumed += numVal; 
-                }
-            } else {
-                totalConsumed += numVal;
-            }
-        });
-
-        res.json({
-            success: true,
-            data: {
-                totalConsumed,
-                goal: 2000,
-                percentage: Math.round((totalConsumed / 2000) * 100),
-                breakdown,
-                activityBurn: { walking: 120, running: 350, workout: 210 }
-            }
-        });
-    } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
-    }
-};
 
 module.exports = { 
     addHealthMetric, 

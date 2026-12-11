@@ -87,47 +87,75 @@ const updateLeaveStatus = async (req, res) => {
 
 
 
-// ADDED: Shift Impact Analysis (Screen 53/54)
+// Shift Impact Analysis (Dynamic On-Duty Shortage Calculation - Screen 53/54)
 const checkLeaveImpact = async (req, res) => {
-    // Figma screen dikhati hai ki agar koi leave pe ja raha hai toh shortage hogi
-    // Ye logic yahan calculate hoga
-    res.json({
-        success: true,
-        impact: "Night duty shortage",
-        message: "Auto reject non-critical leave mode is active"
-    });
+    try {
+        const stationId = req.user.id;
+        const [totalStaff, activeOnDuty, station] = await Promise.all([
+            FireStaff.countDocuments({ stationId }),
+            FireStaff.countDocuments({ stationId, status: 'Active' }),
+            FireStation.findById(stationId).select('isEmergencyModeActive').lean()
+        ]);
+
+        const isShortage = totalStaff > 0 && (activeOnDuty / totalStaff) < 0.5;
+
+        res.json({
+            success: true,
+            totalStaff,
+            activeOnDuty,
+            isShortage,
+            impact: isShortage ? "Duty staff shortage detected (<50% active)" : "Sufficient staff available on duty",
+            message: station?.isEmergencyModeActive 
+                ? "Auto reject non-critical leave mode is active" 
+                : "Normal leave approval mode is active"
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
 
-// ADDED: Detailed Equipment View (Screen 58)
+
+// Detailed Equipment View (Dynamic DB Values - Screen 58)
 const getEquipmentDetails = async (req, res) => {
     try {
-        const item = await FireEquipment.findById(req.params.id);
-        if(!item) return res.status(404).json({message: "Not found"});
+        const item = await FireEquipment.findById(req.params.id).populate('stationId', 'stationName');
+        if (!item) return res.status(404).json({ message: "Not found" });
+
+        const totalQty = Number(item.totalQty || 0);
+        const inServiceQty = item.inService !== undefined ? Number(item.inService) : totalQty;
+        const inStorageQty = item.inStorage !== undefined ? Number(item.inStorage) : Math.max(0, totalQty - inServiceQty);
+
+        // Build dynamic specifications from item.specifications object
+        const specEntries = item.specifications && typeof item.specifications === 'object'
+            ? Object.entries(item.specifications).map(([key, val]) => ({ label: key, value: String(val) }))
+            : [];
+
+        const finalSpecifications = [
+            { label: "Category", value: item.category || "General Equipment" },
+            { label: "Serial Number", value: item.serialNumber || "N/A" },
+            ...specEntries
+        ];
 
         res.json({
             success: true,
             data: {
                 equipmentName: item.equipmentName,
-                status: item.status, // Available, Maintenance, Low Stock
+                status: item.status,
                 stats: {
-                    total: item.totalQty,
-                    inService: 30, // Figma example
-                    inStorage: 15  // Figma example
+                    total: totalQty,
+                    inService: inServiceQty,
+                    inStorage: inStorageQty
                 },
-                // ADDON: Specific Specifications for Screen 58
-                specifications: [
-                    { label: "Category", value: item.category || "Hoses & Nozzles" },
-                    { label: "Diameter", value: "1.5 inches" },
-                    { label: "Working Pressure", value: "400 PSI" }
-                ],
-                // ADDON: Allocation List for Screen 58
+                specifications: finalSpecifications,
                 currentAllocation: [
-                    { name: "Engine 1 (ENG-01)", sub: "Crosslays & Hosebed", qty: 15 },
-                    { name: "Station Supply Room", sub: "Rack B, Shelf 3", qty: 15 }
+                    { name: "Active Service Units", sub: item.stationId?.stationName || "Station Fleet", qty: inServiceQty },
+                    { name: "Station Supply Storage", sub: "Reserve Inventory", qty: inStorageQty }
                 ]
             }
         });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+    } catch (error) { 
+        res.status(500).json({ message: error.message }); 
+    }
 };
 
 const getFireTypes = async (req, res) => {

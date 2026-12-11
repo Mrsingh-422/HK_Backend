@@ -4,22 +4,27 @@ const NurseBooking = require('../../../models/NurseBooking');
 const moment = require('moment');
 const crypto = require('crypto');
 const mongoose = require('mongoose');
+const fs = require('fs');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
+const Groq = require('groq-sdk');
+const CareService = require('../../../models/CareService');
 
 const { getDistance } = require('../../../utils/helpers');
 const { createRazorpayOrder, verifyRazorpaySignature, fetchAndMapRazorpayPayment } = require('../../../utils/razorpay');
 const { sendPushNotification, notifyAdminsAndVendor } = require('../../../utils/notification');
 
-// 1. UPLOAD PRESCRIPTION & PARSE (AI Integration)
+// 1. UPLOAD PRESCRIPTION & PARSE (Static in Dev, Gemini/Groq AI + DB Matching in Production)
 const uploadAndParsePrescription = async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ success: false, message: "Prescription image is required" });
         }
 
-        const imagePath = req.file.path;
+        const imagePath = req.file.path.replace(/\\/g, "/");
         let detectedServices = [];
         let extractedText = "";
 
+        // 1. DEVELOPMENT MODE: Keep Static Response Intact
         if (process.env.NODE_ENV === 'development') {
             extractedText = "Patient needs daily glucose tracking, wound dressing hygiene, and periodic medication injections.";
             detectedServices = [
@@ -27,23 +32,71 @@ const uploadAndParsePrescription = async (req, res) => {
                 { title: "Injection & IV Support", description: "Identified for injection requirements" }
             ];
         } else {
-            // Production Flow logic setup
+            // 2. PRODUCTION MODE: Real AI Vision OCR (Gemini / Groq) + CareService DB Matching
             try {
-                // Here you would integrate Cloud OCR / Vision Client
-                // Example structure matching the development fallback
-                extractedText = "Processed via cloud engine: Sterile wound dressing and critical injection support.";
-                
-                // Matching algorithms to map standard service tags
-                const lowercaseText = extractedText.toLowerCase();
-                if (lowercaseText.includes("dressing") || lowercaseText.includes("wound")) {
-                    detectedServices.push({ title: "Wound Dressing Care", description: "Suggested matching based on prescription keywords" });
+                const fileBuffer = fs.readFileSync(req.file.path);
+                const base64Image = fileBuffer.toString("base64");
+                const mimeType = req.file.mimetype || "image/jpeg";
+
+                // Fetch active master nursing services from DB to help AI map accurate titles
+                const masterServices = await CareService.find().select('category subCategory description').limit(40).lean();
+                const catalogContext = masterServices.map(s => `${s.subCategory} (${s.category})`).join(', ');
+
+                const promptText = `You are a clinical nursing AI assistant. Read this medical prescription image and extract:
+1. "extractedText": A concise summary of all nursing care procedures, injections, dressings, vitals monitoring, or home-care instructions written in the prescription.
+2. "detectedServices": An array of objects [{"title": "Service Name", "description": "Why this nursing care is needed"}] matching the prescription. If applicable, prefer matching from our catalog: [${catalogContext}].
+Return ONLY valid JSON in format: {"extractedText": "...", "detectedServices": [{"title": "...", "description": "..."}]}`;
+
+                let aiRawJson = null;
+
+                // Option A: Google Gemini Vision AI
+                if (process.env.GEMINI_API_KEY) {
+                    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+                    const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash-lite" });
+
+                    const result = await model.generateContent([
+                        promptText,
+                        {
+                            inlineData: {
+                                data: base64Image,
+                                mimeType: mimeType
+                            }
+                        }
+                    ]);
+                    aiRawJson = result.response.text();
+                } 
+                // Option B: Groq Multimodal Vision Fallback
+                else if (process.env.GROQ_API_KEY) {
+                    const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+                    const chatCompletion = await groq.chat.completions.create({
+                        model: "meta-llama/llama-4-scout-17b-16e-instruct",
+                        messages: [
+                            {
+                                role: "user",
+                                content: [
+                                    { type: "text", text: promptText },
+                                    { type: "image_url", image_url: { url: `data:${mimeType};base64,${base64Image}` } }
+                                ]
+                            }
+                        ],
+                        temperature: 0.1
+                    });
+                    aiRawJson = chatCompletion.choices[0]?.message?.content || "";
                 }
-                if (lowercaseText.includes("injection") || lowercaseText.includes("iv")) {
-                    detectedServices.push({ title: "Injection & IV Support", description: "Suggested matching based on prescription keywords" });
+
+                if (aiRawJson) {
+                    const cleanedJson = aiRawJson.replace(/```json|```/gi, '').trim();
+                    const parsed = JSON.parse(cleanedJson);
+                    extractedText = parsed.extractedText || "";
+                    if (Array.isArray(parsed.detectedServices)) {
+                        detectedServices = parsed.detectedServices.map(s => ({
+                            title: String(s.title || "Nursing Care"),
+                            description: String(s.description || "Recommended based on prescription")
+                        }));
+                    }
                 }
             } catch (err) {
-                console.error("Cloud AI service returned error:", err);
-                // Fail-safe empty state allows user to manually type on the UI side
+                console.error("Production AI Prescription Parse Error:", err.message);
                 extractedText = "";
                 detectedServices = [];
             }

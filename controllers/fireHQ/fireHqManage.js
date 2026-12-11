@@ -6,6 +6,9 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { deleteFile } = require('../../utils/fileHandler');
 const { getDistance } = require('../../utils/helpers');
+const moment = require('moment');
+const EmergencyContact = require('../../models/EmergencyContact');
+const Footer = require('../../models/Footer');
 
 const mongoose = require('mongoose');
 
@@ -176,13 +179,12 @@ const getStationDetails = async (req, res) => {
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
-// 4. CASE HISTORY WITH FILTERS (Screen 11 & 12)
+// 4. CASE HISTORY WITH FILTERS & DYNAMIC TIMEAGO (Screen 11 & 12)
 const getCaseHistory = async (req, res) => {
     try {
-        const { status, search, timeframe } = req.query; // timeframe: 'This Month', 'Last Month'
+        const { status, search, timeframe } = req.query;
         const hqId = req.user.id;
 
-        // Default: sirf closed/archived cases dikhao
         let query = { hqId, status: { $in: ['Closed', 'Archived'] } };
         
         if (status && status !== 'All') query.status = status;
@@ -194,37 +196,49 @@ const getCaseHistory = async (req, res) => {
             ];
         }
 
-        // Timeframe filter (Figma Screen logic)
         if (timeframe === 'This Month') {
             const startOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
             query.resolvedAt = { $gte: startOfMonth };
+        } else if (timeframe === 'Last Month') {
+            const startOfLastMonth = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1);
+            const endOfLastMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 0, 23, 59, 59);
+            query.resolvedAt = { $gte: startOfLastMonth, $lte: endOfLastMonth };
         }
 
         const cases = await FireCase.find(query)
-            .sort({ resolvedAt: -1 })
-            .populate('stationId', 'stationName'); // Taaki pta chale kis station ne resolve kiya
+            .sort({ resolvedAt: -1, updatedAt: -1 })
+            .populate('stationId', 'stationName');
 
         res.json({ 
             success: true, 
             count: cases.length, 
             data: cases.map(c => ({
                 ...c._doc,
-                timeAgo: "2 Days Ago", // Flutter side logic ke liye helpful placeholder
-                displayStatus: c.status === 'Closed' ? 'Investigation Completed' : 'Case Archived' // Figma Labels
+                timeAgo: moment(c.resolvedAt || c.updatedAt || c.createdAt).fromNow(),
+                displayStatus: c.status === 'Closed' ? 'Investigation Completed' : 'Case Archived'
             }))
         });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+    } catch (error) { 
+        res.status(500).json({ message: error.message }); 
+    }
 };
 
-// 5. CONTACT ADMIN (Screen 16/17 Help Modal)
+// 5. CONTACT ADMIN (Dynamic DB Lookup - Screen 16/17 Help Modal)
 const getAdminContact = async (req, res) => {
-    res.json({
-        success: true,
-        data: {
-            phone: "+91 9876543210",
-            email: "help@gmail.com"
-        }
-    });
+    try {
+        const emergencyContact = await EmergencyContact.findOne().sort({ createdAt: -1 }).lean();
+        const footerConfig = await Footer.findOne().lean();
+
+        res.json({
+            success: true,
+            data: {
+                phone: emergencyContact?.contactOne || footerConfig?.phones?.[0] || "+91 9876543210",
+                email: emergencyContact?.email || footerConfig?.emails?.[0] || "help@healthkangaroo.com"
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
 };
 
 // 6. UPDATE FIRE STATION
@@ -416,16 +430,46 @@ const reassignFireCase = async (req, res) => {
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
-// D. DASHBOARD CHART DATA (Screen 9 background chart)
+// D. DASHBOARD CHART DATA (Real MongoDB Monthly Aggregation - Screen 9)
 const getDashboardChartData = async (req, res) => {
     try {
-        // Sirf example ke liye monthly breakdown
-        const stats = [
-            { month: 'Jan', cases: 45 }, { month: 'Feb', cases: 52 },
-            { month: 'Mar', cases: 35 } // current month
-        ];
+        const hqObjId = new mongoose.Types.ObjectId(req.user.id);
+        const currentYear = new Date().getFullYear();
+        const startOfYear = new Date(currentYear, 0, 1);
+        const endOfYear = new Date(currentYear, 11, 31, 23, 59, 59);
+
+        const monthlyAgg = await FireCase.aggregate([
+            {
+                $match: {
+                    hqId: hqObjId,
+                    createdAt: { $gte: startOfYear, $lte: endOfYear }
+                }
+            },
+            {
+                $group: {
+                    _id: { $month: "$createdAt" },
+                    cases: { $sum: 1 }
+                }
+            },
+            { $sort: { "_id": 1 } }
+        ]);
+
+        const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const currentMonthIdx = new Date().getMonth();
+
+        const stats = [];
+        for (let i = 0; i <= currentMonthIdx; i++) {
+            const found = monthlyAgg.find(m => m._id === (i + 1));
+            stats.push({
+                month: monthNames[i],
+                cases: found ? found.cases : 0
+            });
+        }
+
         res.json({ success: true, data: stats });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+    } catch (error) { 
+        res.status(500).json({ message: error.message }); 
+    }
 };
 
 
