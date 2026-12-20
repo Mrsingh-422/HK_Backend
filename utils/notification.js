@@ -35,21 +35,21 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
                     data: data || {}
                 });
             } catch (dbErr) {
-                console.error("❌ Error saving UserNotification to MongoDB:", dbErr.message);
+                console.error("Error saving UserNotification to MongoDB:", dbErr.message);
             }
         }
 
-        // 🚨 2. PERSISTENCE FIX: Save in MongoDB DriverNotification inbox if recipient is driver
+        // 2. Save in MongoDB DriverNotification inbox if recipient is driver
         if (targetType === 'driver') {
             try {
                 await DriverNotification.create({
                     driverId: cleanTargetId,
                     title: String(title),
                     message: String(body),
-                    type: data.type === 'RETURN_PICKUP_TASK' ? 'Return Pickup Task' : 'New Task Assigned'
+                    type: data.type || 'New Task Assigned'
                 });
             } catch (dbDriverErr) {
-                console.error("❌ Error saving DriverNotification to MongoDB:", dbDriverErr.message);
+                console.error("Error saving DriverNotification to MongoDB:", dbDriverErr.message);
             }
         }
 
@@ -77,7 +77,7 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
                 recipient = await Pharmacy.findById(cleanTargetId).select('fcmToken');
                 break;
             case 'driver':
-                recipient = await Driver.findById(cleanTargetId).select('fcmToken');
+                recipient = await Driver.findById(cleanTargetId).select('fcmToken vendorType');
                 break;
             case 'ambulance':
                 recipient = await Ambulance.findById(cleanTargetId).select('fcmToken');
@@ -96,6 +96,15 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
                 }
             }
 
+            // Android Channel & Sound Configuration based on actor role
+            let channelId = "high_importance_channel";
+            let soundName = "default";
+
+            if (targetType === 'driver' && recipient?.vendorType === 'Nurse') {
+                channelId = "nurse_incoming_visits_v1";
+                soundName = "pharmacy_order_alert";
+            }
+
             const message = {
                 notification: { 
                     title: String(title), 
@@ -103,29 +112,40 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
                 },
                 data: {
                     ...stringifiedData,
+                    eventId: `EVT-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
                     click_action: "FLUTTER_NOTIFICATION_CLICK"
                 },
                 android: {
                     priority: "high",
                     notification: {
-                        sound: "default",
-                        channelId: "high_importance_channel",
+                        sound: soundName,
+                        channelId: channelId,
                         defaultVibrateTimings: true,
-                        defaultSound: true
+                        defaultSound: soundName === "default"
                     }
                 },
                 apns: {
                     headers: { "apns-priority": "10" },
-                    payload: { aps: { sound: "default", badge: 1, contentAvailable: true } }
+                    payload: { aps: { sound: `${soundName}.aiff`, badge: 1, contentAvailable: true } }
                 },
                 token: deviceToken
             };
 
             await getMessaging().send(message);
-            console.log(`✅ FCM Push dispatched to ${targetType} ID: ${cleanTargetId}`);
+            console.log(`[FCM Push Success]: Sent to ${targetType} [${cleanTargetId}] on Channel: ${channelId}`);
         }
     } catch (error) {
-        console.error("❌ FCM Push Error:", error.message);
+        // Clean up invalid or unregistered tokens automatically
+        if (error.code === 'messaging/registration-token-not-registered' || error.code === 'messaging/invalid-registration-token') {
+            console.warn(`[FCM Token Invalidation]: Cleaning up invalid token for ${targetType} [${targetId}]`);
+            if (targetType === 'driver') {
+                await Driver.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
+            } else if (targetType === 'user') {
+                await User.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
+            }
+        } else {
+            console.error("FCM Push Error:", error.message);
+        }
     }
 };
 

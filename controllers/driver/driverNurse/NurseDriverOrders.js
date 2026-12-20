@@ -9,7 +9,98 @@ const mongoose = require('mongoose');
 const ProfileUpdateRequest = require('../../../models/ProfileUpdateRequest'); // For handling profile update requests
 const { deleteFile } = require('../../../utils/fileHandler');
 const { sendPushNotification } = require('../../../utils/notification');
-const { verifyFirebasePhoneToken } = require('../../../utils/firebaseAuthHelper');
+const { verifyFirebasePhoneToken } = require('../../../utils/firebaseAuthHelper');  
+const Footer = require('../../../models/Footer');
+const EmergencyContact = require('../../../models/EmergencyContact');
+
+const { sendEmailOTP } = require('../../../utils/emailService');
+
+
+// Helper: Format and enrich booking object for Flutter
+const formatBookingForNurseApp = (b) => {
+    const rawMethod = String(b.paymentMethod || '').trim().toUpperCase();
+    const isCod = rawMethod === 'COD' || rawMethod.includes('CASH');
+    const isPaid = b.paymentStatus === 'Paid' || b.paymentStatus === 'Done';
+    const isHospital = b.assessmentLocation === 'At Hospital';
+
+    const baseAmount = Number(b.totalPrice || b.priceBreakdown?.totalPrice || 0);
+    const extraConsumables = Number(b.totalConsumableCharges || 0);
+    const extraService = Number(b.extraServicePayment || 0);
+    const updatedTotalPrice = baseAmount + extraConsumables + extraService;
+    const outstandingAmount = isPaid ? (extraConsumables + extraService) : updatedTotalPrice;
+
+    // Determine location object
+    let destinationCoordinates = [76.7179, 30.7046];
+    if (isHospital && b.hospitalDetails?.location?.coordinates) {
+        destinationCoordinates = b.hospitalDetails.location.coordinates;
+    } else if (b.address?.location?.coordinates) {
+        destinationCoordinates = b.address.location.coordinates;
+    }
+
+    // 15-Minute No-Show Waiting Window
+    const arrivedAtTime = b.arrivedAt ? new Date(b.arrivedAt) : null;
+    const noShowEligibleAt = b.noShowEligibleAt ? new Date(b.noShowEligibleAt) : (arrivedAtTime ? new Date(arrivedAtTime.getTime() + 15 * 60 * 1000) : null);
+    const noShowAllowed = Boolean(arrivedAtTime && new Date() >= noShowEligibleAt && b.status === 'Arrived');
+
+    return {
+        _id: b._id,
+        bookingId: b.bookingId,
+        status: b.status,
+        driverAccepted: b.driverAccepted ?? false,
+        acceptedAt: b.acceptedAt ?? null,
+        journeyStartedAt: b.journeyStartedAt ?? null,
+        arrivedAt: b.arrivedAt ?? null,
+        noShowEligibleAt,
+        noShowAllowed,
+        startedAt: b.startedAt ?? null,
+        completionSubmitted: b.completionSubmitted ?? false,
+        completionSubmittedAt: b.completionSubmittedAt ?? null,
+        completedAt: b.completedAt ?? null,
+        createdAt: b.createdAt,
+        updatedAt: b.updatedAt,
+
+        assessmentLocation: b.assessmentLocation || 'At Home',
+        destinationCoordinates, // GeoJSON [longitude, latitude]
+        destinationAddress: isHospital ? {
+            hospitalName: b.hospitalDetails?.hospitalName || "Hospital",
+            wardName: b.hospitalDetails?.wardName || "General",
+            bedNumber: b.hospitalDetails?.bedNumber || "Unassigned",
+            floorNumber: b.hospitalDetails?.floorNumber || "1st Floor",
+            coordinates: destinationCoordinates
+        } : {
+            name: b.address?.name || "Patient",
+            phone: b.address?.phone || "",
+            houseNo: b.address?.houseNo || "",
+            landmark: b.address?.landmark || "",
+            city: b.address?.city || "",
+            pincode: b.address?.pincode || "",
+            addressType: b.address?.addressType || "Home",
+            coordinates: destinationCoordinates
+        },
+
+        patients: b.patients || [],
+        healthDetails: b.healthDetails || {},
+        serviceDetails: b.serviceDetails || {},
+        selectedConsumables: b.selectedConsumables || [],
+
+        // Completion & Reconciliation State
+        usedConsumable: b.usedConsumable || false,
+        totalConsumableCharges: extraConsumables,
+        extraServicePayment: extraService,
+        updatedTotalPrice,
+        outstandingAmountDue: Math.max(0, outstandingAmount),
+        handmadeInvoice: b.handmadeInvoice || null,
+        serviceNotes: b.serviceNotes || "",
+        progressPhotos: b.progressPhotos || [],
+
+        // Payment status
+        paymentMethod: isCod ? 'COD' : 'Online',
+        paymentStatus: b.paymentStatus || 'Pending',
+        isCod,
+        isPaid,
+        dailySessions: b.dailySessions || []
+    };
+};
 
 // ==========================================
 // 1. LOGIN & FORGOT PASSWORD FLOW
@@ -19,42 +110,58 @@ const { verifyFirebasePhoneToken } = require('../../../utils/firebaseAuthHelper'
 const forgotPassword = async (req, res) => {
     try {
         const { email } = req.body;
-        const driver = await Driver.findOne({ username: email, vendorType: 'Nurse' });
-        if (!driver) return res.status(404).json({ message: "Nurse account not found with this email" });
+        if (!email) return res.status(400).json({ success: false, message: "Registered email/username is required" });
 
-        // Static OTP for testing
-        driver.token = "1111"; // Temp storage of reset OTP
+        const driver = await Driver.findOne({ username: email.trim(), vendorType: 'Nurse' });
+        if (!driver) return res.status(404).json({ success: false, message: "Nurse account not found." });
+
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        driver.token = otp;
         await driver.save();
 
-        res.json({ success: true, message: "OTP sent to your registered email", debugOtp: "1111" });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        if (email.includes('@')) {
+            await sendEmailOTP(email.trim(), otp);
+        }
+
+        res.status(200).json({
+            success: true,
+            message: "OTP sent to registered email.",
+            debugOtp: process.env.NODE_ENV === 'production' ? undefined : otp
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
 
-// Verify Forgot Password OTP (Figma Screen 10)
+
 const verifyForgotOtp = async (req, res) => {
     try {
         const { email, otp } = req.body;
-        const driver = await Driver.findOne({ username: email, token: otp });
-        if (!driver) return res.status(400).json({ success: false, message: "Invalid OTP" });
+        const driver = await Driver.findOne({ username: email, token: String(otp).trim() });
+        if (!driver) return res.status(400).json({ success: false, message: "Invalid or expired OTP." });
 
-        res.json({ success: true, message: "OTP verified successfully. You can now reset your password." });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        res.status(200).json({ success: true, message: "OTP verified successfully. Proceed to reset." });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
 
-// Reset Password (Figma Screen 10)
 const resetPassword = async (req, res) => {
     try {
         const { email, password } = req.body;
         const driver = await Driver.findOne({ username: email });
-        if (!driver) return res.status(404).json({ message: "Nurse account not found" });
+        if (!driver) return res.status(404).json({ success: false, message: "Nurse account not found." });
 
         driver.password = await bcrypt.hash(String(password), 10);
-        driver.token = null; // Clear OTP token
+        driver.token = null;
         await driver.save();
 
-        res.json({ success: true, message: "Password updated successfully!" });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        res.status(200).json({ success: true, message: "Password updated successfully!" });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
+
 
 
 // ==========================================
@@ -68,39 +175,36 @@ const changePassword = async (req, res) => {
         const driver = await Driver.findById(req.user.id).select('+password');
 
         if (!(await bcrypt.compare(String(oldPassword), driver.password))) {
-            return res.status(400).json({ success: false, message: "Old password does not match" });
+            return res.status(400).json({ success: false, message: "Old password does not match." });
         }
 
         driver.password = await bcrypt.hash(String(newPassword), 10);
         await driver.save();
 
-        res.json({ success: true, message: "Password changed successfully" });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        res.status(200).json({ success: true, message: "Password changed successfully." });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
 
 const updateProfile = async (req, res) => {
     try {
+        const driverId = req.user.id;
         const { name, address, alternateNumber } = req.body;
-        const updateData = { name, address, alternateNumber };
- 
-       
-        if (req.file) {
-            updateData.profilePic = req.file.path;
+        const updates = {};
+
+        if (name) updates.name = name.trim();
+        if (address) updates.address = address.trim();
+        if (alternateNumber) updates.alternateNumber = alternateNumber.trim();
+
+        if (req.files?.profilePic && req.files.profilePic[0]) {
+            updates.profilePic = `/uploads/nurse_progress/${req.files.profilePic[0].filename}`;
         }
- 
-        const driver = await Driver.findByIdAndUpdate(
-            req.user.id,
-            updateData,
-            { new: true, runValidators: true }
-        );
- 
-        if (!driver) {
-            return res.status(404).json({ success: false, message: "Driver not found" });
-        }
- 
-        res.json({ success: true, message: "Profile updated successfully", data: driver });
+
+        const driver = await Driver.findByIdAndUpdate(driverId, { $set: updates }, { new: true });
+        res.status(200).json({ success: true, message: "Profile updated successfully.", data: driver });
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        res.status(500).json({ success: false, message: error.message });
     }
 };
  
@@ -108,10 +212,21 @@ const updateProfile = async (req, res) => {
 // Switch Online / Offline Status (Figma Screen 3)
 const toggleDriverStatus = async (req, res) => {
     try {
-        const { status } = req.body; // 'Available' or 'Offline'
-        const driver = await Driver.findByIdAndUpdate(req.user.id, { status }, { new: true });
-        res.json({ success: true, message: `Driver status updated to ${status}`, data: driver });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        const { status } = req.body;
+        if (!['Available', 'Offline'].includes(status)) {
+            return res.status(400).json({ success: false, message: "Status must be 'Available' or 'Offline'." });
+        }
+
+        const driver = await Driver.findByIdAndUpdate(
+            req.user.id, 
+            { $set: { status, isOnline: status === 'Available' } }, 
+            { new: true }
+        );
+
+        res.status(200).json({ success: true, message: `Status updated to ${status}`, data: driver });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
 
 
@@ -120,166 +235,49 @@ const toggleDriverStatus = async (req, res) => {
 // @access  Private (Driver)
 const getNurseDashboard = async (req, res) => {
     try {
-        const staffId = req.user.id;
+        const driverId = req.user.id;
+        const driver = await Driver.findById(driverId);
+        if (!driver) return res.status(404).json({ success: false, message: "Nurse account not found." });
 
-        const driver = await Driver.findById(staffId).select('-password -token');
-        if (!driver) {
-            return res.status(404).json({ success: false, message: "Staff driver account not found." });
-        }
-
-        const todayStart = moment().startOf('day').toDate();
-
-        // 1. Count Active Assigned Services
         const activeCount = await NurseBooking.countDocuments({
-            assignedStaffId: staffId,
+            assignedStaffId: driverId,
             status: { $in: ['Assigned', 'On-The-Way', 'Arrived', 'Service-Started'] }
         });
-
-        // 2. Count Today's Completed Services
-        const completedCount = await NurseBooking.countDocuments({
-            assignedStaffId: staffId,
-            status: 'Completed',
-            completedAt: { $gte: todayStart }
-        });
-
-        // 3. Calculate Pending Cash on Delivery (COD) to Collect from active trips
-        const activeCodBookings = await NurseBooking.find({
-            assignedStaffId: staffId,
-            paymentMethod: 'COD',
-            paymentStatus: 'Pending',
-            status: { $in: ['Assigned', 'On-The-Way', 'Arrived', 'Service-Started'] }
-        }).select('totalPrice priceBreakdown').lean();
-
-        const pendingCashToCollect = activeCodBookings.reduce((sum, b) => {
-            return sum + Number(b.totalPrice || b.priceBreakdown?.totalPrice || 0);
-        }, 0);
 
         res.status(200).json({
             success: true,
             data: {
                 driver: {
-                    id: driver._id,
                     name: driver.name,
-                    phone: driver.phone,
-                    address: driver.address || "Field Operations Desk",
-                    profilePic: driver.profilePic || null,
-                    vehicleNumber: driver.vehicleNumber || "",
-                    vehicleType: driver.vehicleType || "Scooter",
+                    address: driver.address || "Tdi City Mohali, Punjab",
+                    profilePic: driver.profilePic,
                     isOnline: driver.status !== 'Offline',
                     status: driver.status
                 },
-                metrics: {
-                    activeServicesCount: activeCount,
-                    completedTodayCount: completedCount,
-                    pendingCashToCollect: Math.round(pendingCashToCollect)
-                }
+                activeServicesCount: activeCount
             }
         });
-
     } catch (error) {
-        console.error("Get Nurse Driver Dashboard Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 // @desc    Get All Assigned Services for Nurse Field Staff (Enriched with COD/Online, Venue & Timing)
 // @route   GET /driver/nurse/orders/list
 // @access  Private (Driver)
 const getNurseBookings = async (req, res) => {
     try {
-        const staffId = req.user.id;
-        const { statusFilter } = req.query; // 'All', 'Active', 'Complete', 'Cancelled'
-        
-        let query = { assignedStaffId: staffId };
+        const driverId = req.user.id;
+        const bookings = await NurseBooking.find({
+            assignedStaffId: driverId,
+            status: { $in: ['Assigned', 'On-The-Way', 'Arrived', 'Service-Started'] }
+        }).sort({ createdAt: -1 }).lean();
 
-        if (statusFilter && statusFilter !== 'All') {
-            if (statusFilter === 'Active') {
-                query.status = { $in: ['Assigned', 'On-The-Way', 'Arrived', 'Service-Started'] };
-            } else if (statusFilter === 'Complete') {
-                query.status = 'Completed';
-            } else if (statusFilter === 'Cancelled') {
-                query.status = { $in: ['Cancelled', 'No-Show'] };
-            }
-        }
-
-        const bookings = await NurseBooking.find(query)
-            .populate('userId', 'name phone profilePic gender dob')
-            .populate('serviceId', 'title description procedureIncluded servicesOffered')
-            .populate('packageId', 'packageName description')
-            .sort({ createdAt: -1 })
-            .lean();
-
-        const formattedBookings = bookings.map(booking => {
-            const rawMethod = String(booking.paymentMethod || '').trim().toUpperCase();
-            const isCod = rawMethod === 'COD' || rawMethod.includes('CASH') || rawMethod === 'PAY ON VISIT';
-            const isPaid = booking.paymentStatus === 'Paid' || booking.paymentStatus === 'Done';
-
-            const isHospital = booking.assessmentLocation === 'At Hospital';
-            let destinationLabel = "Home Address";
-            if (isHospital && booking.hospitalDetails) {
-                destinationLabel = `${booking.hospitalDetails.hospitalName || 'Hospital'} (${booking.hospitalDetails.wardName || 'Ward'} - Bed: ${booking.hospitalDetails.bedNumber || 'Bed'})`;
-            } else if (booking.address && booking.address.houseNo) {
-                destinationLabel = `${booking.address.houseNo}, ${booking.address.city || ''} - ${booking.address.pincode || ''}`.replace(/^, |, $/g, '');
-            }
-
-            const primaryPatient = (Array.isArray(booking.patients) && booking.patients.length > 0)
-                ? booking.patients[0]
-                : { name: booking.userId?.name || "Patient", relation: "Self" };
-
-            let formattedScheduleDate = "";
-            if (booking.schedule?.startDate) {
-                const sDate = moment(booking.schedule.startDate).format("DD MMM YYYY");
-                if (booking.schedule.duration === 'For Multiple Days' && booking.schedule.endDate && !moment(booking.schedule.startDate).isSame(booking.schedule.endDate, 'day')) {
-                    const eDate = moment(booking.schedule.endDate).format("DD MMM YYYY");
-                    formattedScheduleDate = `${sDate} - ${eDate}`;
-                } else {
-                    formattedScheduleDate = sDate;
-                }
-            }
-
-            const travelDeliveryFee = Number(
-                booking.priceBreakdown?.travelFee !== undefined 
-                    ? booking.priceBreakdown.travelFee 
-                    : (booking.priceBreakdown?.deliveryCharge || 0)
-            );
-
-            return {
-                ...booking,
-                userName: booking.userId?.name || "Patient",
-                patientName: primaryPatient.name || primaryPatient.patientName || "Patient",
-                primaryPatientRelation: primaryPatient.relation || "Self",
-                patientCount: Array.isArray(booking.patients) ? booking.patients.length : 1,
-                
-                // Payment Identifiers for Staff
-                paymentMethod: isCod ? 'COD' : 'Online',
-                paymentStatus: booking.paymentStatus || 'Pending',
-                isCod,
-                isPaid,
-                collectCashAmount: isCod && !isPaid ? Number(booking.totalPrice || 0) : 0,
-                paymentDisplayLabel: isCod ? "Collect Cash on Visit (COD)" : (isPaid ? "Paid Online" : "Online (Pending)"),
-
-                // Venue & Timings
-                destinationLabel,
-                assessmentLocation: booking.assessmentLocation || "At Home",
-                formattedScheduleDate,
-                formattedScheduleTime: booking.schedule?.startTime ? moment(booking.schedule.startTime, ["HH:mm", "hh:mm A"]).format("hh:mm A") : "09:00 AM",
-
-                // Charges breakdown
-                travelFee: travelDeliveryFee,
-                deliveryCharge: travelDeliveryFee,
-                totalAmount: Number(booking.totalPrice || booking.priceBreakdown?.totalPrice || 0)
-            };
-        });
-
-        res.status(200).json({ 
-            success: true, 
-            count: formattedBookings.length, 
-            data: formattedBookings 
-        });
-
-    } catch (error) { 
-        console.error("Get Driver Nurse Bookings Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+        const formatted = bookings.map(b => formatBookingForNurseApp(b));
+        res.status(200).json({ success: true, count: formatted.length, data: formatted });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -289,105 +287,20 @@ const getNurseBookings = async (req, res) => {
 const getBookingDetail = async (req, res) => {
     try {
         const { bookingId } = req.params;
-        const staffId = req.user.id;
-
         const isObjectId = mongoose.isValidObjectId(bookingId);
-        const query = isObjectId 
-            ? { _id: bookingId } 
-            : { bookingId: String(bookingId).trim() };
+        const query = {
+            assignedStaffId: req.user.id,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
+        };
 
-        const booking = await NurseBooking.findOne(query)
-            .populate('userId', 'name phone email profilePic gender dob')
-            .populate('nurseId', 'name phone email city address rating')
-            .populate('selectedConsumables.consumableId', 'itemName size mrp unitType')
-            .populate('serviceId', 'title description procedureIncluded servicesOffered')
-            .populate('packageId', 'packageName description')
-            .lean();
-
+        const booking = await NurseBooking.findOne(query).lean();
         if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking record not found." });
+            return res.status(404).json({ success: false, message: "Booking not found or not assigned to you." });
         }
 
-        const rawMethod = String(booking.paymentMethod || '').trim().toUpperCase();
-        const isCod = rawMethod === 'COD' || rawMethod.includes('CASH') || rawMethod === 'PAY ON VISIT';
-        const isPaid = booking.paymentStatus === 'Paid' || booking.paymentStatus === 'Done';
-
-        const isHospital = booking.assessmentLocation === 'At Hospital';
-        let destinationLabel = "Home Address";
-        if (isHospital && booking.hospitalDetails) {
-            destinationLabel = `${booking.hospitalDetails.hospitalName || 'Hospital'} (${booking.hospitalDetails.wardName || 'Ward'} - Bed: ${booking.hospitalDetails.bedNumber || 'Bed'})`;
-        } else if (booking.address && booking.address.houseNo) {
-            destinationLabel = `${booking.address.houseNo}, ${booking.address.city || ''} - ${booking.address.pincode || ''}`.replace(/^, |, $/g, '');
-        }
-
-        const primaryPatient = (Array.isArray(booking.patients) && booking.patients.length > 0)
-            ? booking.patients[0]
-            : { name: booking.userId?.name || "Patient", relation: "Self" };
-
-        const travelDeliveryFee = Number(
-            booking.priceBreakdown?.travelFee !== undefined 
-                ? booking.priceBreakdown.travelFee 
-                : (booking.priceBreakdown?.deliveryCharge || 0)
-        );
-
-        let formattedScheduleDate = "";
-        if (booking.schedule?.startDate) {
-            const sDate = moment(booking.schedule.startDate).format("DD MMM YYYY");
-            if (booking.schedule.duration === 'For Multiple Days' && booking.schedule.endDate && !moment(booking.schedule.startDate).isSame(booking.schedule.endDate, 'day')) {
-                const eDate = moment(booking.schedule.endDate).format("DD MMM YYYY");
-                formattedScheduleDate = `${sDate} - ${eDate}`;
-            } else {
-                formattedScheduleDate = sDate;
-            }
-        }
-
-        res.status(200).json({
-            success: true,
-            data: {
-                ...booking,
-                userName: booking.userId?.name || "Patient",
-                patientName: primaryPatient.name || primaryPatient.patientName || "Patient",
-                primaryPatientRelation: primaryPatient.relation || "Self",
-                patientCount: Array.isArray(booking.patients) ? booking.patients.length : 1,
-
-                // Payment Status
-                paymentMethod: isCod ? 'COD' : 'Online',
-                paymentStatus: booking.paymentStatus || 'Pending',
-                isCod,
-                isPaid,
-                collectCashAmount: isCod && !isPaid ? Number(booking.totalPrice || 0) : 0,
-                paymentDisplayLabel: isCod ? "Collect Cash on Visit (COD)" : (isPaid ? "Paid Online" : "Online (Pending)"),
-
-                // Venue & Address
-                assessmentLocation: booking.assessmentLocation || "At Home",
-                hospitalDetails: booking.hospitalDetails || null,
-                destinationLabel,
-
-                // Timings & OTPs
-                formattedScheduleDate,
-                formattedScheduleTime: booking.schedule?.startTime ? moment(booking.schedule.startTime, ["HH:mm", "hh:mm A"]).format("hh:mm A") : "09:00 AM",
-                serviceOTP: booking.serviceOTP,
-                completionOTP: booking.completionOTP,
-
-                // Medical / Prescription Reference
-                prescriptionImage: booking.prescriptionImage || null,
-                dailySessions: booking.dailySessions || [],
-
-                // Financial Breakdown
-                travelFee: travelDeliveryFee,
-                deliveryCharge: travelDeliveryFee,
-                priceBreakdown: {
-                    ...booking.priceBreakdown,
-                    travelFee: travelDeliveryFee,
-                    deliveryCharge: travelDeliveryFee,
-                    originalTravelFee: Number(booking.priceBreakdown?.originalTravelFee || travelDeliveryFee || 45)
-                }
-            }
-        });
-
-    } catch (error) { 
-        console.error("Get Driver Booking Detail Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+        res.status(200).json({ success: true, data: formatBookingForNurseApp(booking) });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -396,109 +309,58 @@ const getBookingDetail = async (req, res) => {
 // @access  Private (Driver)
 const respondToBooking = async (req, res) => {
     try {
-        const { action, reason } = req.body; // 'Accept' or 'Reject'
         const { bookingId } = req.params;
-        const staffId = req.user.id;
+        const { action } = req.body;
+        const driverId = req.user.id;
 
-        if (!action || !['Accept', 'Reject'].includes(action)) {
-            return res.status(400).json({ success: false, message: "Action must be either 'Accept' or 'Reject'." });
+        if (!['Accept', 'Reject'].includes(action)) {
+            return res.status(400).json({ success: false, message: "action must be 'Accept' or 'Reject'." });
         }
 
         const isObjectId = mongoose.isValidObjectId(bookingId);
-        const query = isObjectId 
-            ? { _id: bookingId } 
-            : { bookingId: String(bookingId).trim() };
+        const booking = await NurseBooking.findOne({
+            assignedStaffId: driverId,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
+        });
 
-        const booking = await NurseBooking.findOne(query);
         if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking record not found." });
+            return res.status(404).json({ success: false, message: "Booking assignment not found." });
         }
 
-        // =========================================================================
-        // 1. ACCEPT DUTY
-        // =========================================================================
         if (action === 'Accept') {
-            // Check if staff is actively in-transit or on-site with ANOTHER patient
-            const activeOtherJob = await NurseBooking.findOne({
-                assignedStaffId: staffId,
-                _id: { $ne: booking._id },
-                status: { $in: ['On-The-Way', 'Arrived', 'Service-Started'] }
-            });
-
-            if (activeOtherJob) {
-                return res.status(400).json({ 
-                    success: false, 
-                    message: "You are currently busy executing another service. Finish current task first." 
-                });
-            }
-
+            booking.driverAccepted = true;
+            booking.acceptedAt = new Date();
             booking.status = 'Assigned';
-            booking.assignedStaffId = staffId;
             await booking.save();
 
-            // Lock staff status to Busy
-            await Driver.findByIdAndUpdate(staffId, { $set: { status: 'Busy', isOnline: true } });
+            await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Busy' } });
 
-            // Notify Patient that staff has accepted duty
-            if (booking.userId) {
-                try {
-                    await sendPushNotification(
-                        booking.userId,
-                        'user',
-                        "Nurse Confirmed Your Duty! 👩‍⚕️",
-                        `Nurse ${req.user.name || ''} has accepted your service booking #${booking.bookingId}.`,
-                        { bookingId: booking._id.toString(), type: 'nurse_accepted_duty' }
-                    );
-                } catch (e) {}
-            }
-
-            return res.status(200).json({ 
-                success: true, 
-                message: "Service duty accepted successfully.", 
-                data: booking 
+            return res.status(200).json({
+                success: true,
+                message: "Booking accepted successfully.",
+                data: formatBookingForNurseApp(booking.toObject())
             });
         }
 
-        // =========================================================================
-        // 2. REJECT DUTY
-        // =========================================================================
         if (action === 'Reject') {
-            const dropReason = reason || "Staff declined assignment.";
-
-            booking.rejectedBy.push(staffId);
+            booking.driverAccepted = false;
             booking.assignedStaffId = null;
-            booking.status = 'Confirmed'; // Pool back for bureau reassignment
-            booking.cancelReason = dropReason;
+            booking.status = 'Pending';
+            booking.rejectedBy.push(driverId);
             await booking.save();
 
-            // Release staff driver back to Available
-            await Driver.findByIdAndUpdate(staffId, { $set: { status: 'Available', isOnline: true } });
+            await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available' } });
 
-            // Alert Nurse Bureau to reassign immediately
-            if (booking.nurseId) {
-                try {
-                    await sendPushNotification(
-                        booking.nurseId,
-                        'nurse',
-                        "⚠️ Staff Nurse Declined Duty!",
-                        `Nurse staff ${req.user.name || ''} declined booking #${booking.bookingId}. Please assign another staff.`,
-                        { bookingId: booking._id.toString(), type: 'staff_declined_duty' }
-                    );
-                } catch (e) {}
-            }
-
-            return res.status(200).json({ 
-                success: true, 
-                message: "Duty declined. Booking pooled back for reassignment.", 
-                data: booking 
+            return res.status(200).json({
+                success: true,
+                message: "Booking rejected and returned to Nurse Bureau pool."
             });
         }
-
-    } catch (error) { 
-        console.error("Respond To Booking Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 // @desc    Field Staff Rejects or Drops Assigned Booking (Pools Back & Alerts Nurse Bureau Instantly)
 // @route   PATCH /driver/nurse/orders/reject-reason/:bookingId
@@ -507,50 +369,37 @@ const rejectBookingWithReason = async (req, res) => {
     try {
         const { bookingId } = req.params;
         const { cancelReason, additionalComments } = req.body;
-        const staffId = req.user.id;
+        const driverId = req.user.id;
 
-        const booking = await NurseBooking.findById(bookingId);
+        const isObjectId = mongoose.isValidObjectId(bookingId);
+        const booking = await NurseBooking.findOne({
+            assignedStaffId: driverId,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
+        });
+
         if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking record not found." });
+            return res.status(404).json({ success: false, message: "Booking assignment not found." });
         }
 
-        const dropReason = cancelReason || "Staff unavailable due to emergency";
-
-        // Pool booking back to Confirmed with no assigned staff
-        booking.rejectedBy.push(staffId);
+        booking.driverAccepted = false;
         booking.assignedStaffId = null;
-        booking.status = 'Confirmed';
-        booking.cancelReason = dropReason;
+        booking.status = 'Pending';
+        booking.cancelReason = cancelReason || "Declined by assigned nurse";
         booking.additionalComments = additionalComments || "";
+        booking.rejectedBy.push(driverId);
         await booking.save();
 
-        // Free driver back to Available
-        await Driver.findByIdAndUpdate(staffId, { $set: { status: 'Available', isOnline: true } });
-
-        // 🚨 Alert Nurse Bureau that assigned staff rejected the duty
-        if (booking.nurseId) {
-            try {
-                await sendPushNotification(
-                    booking.nurseId,
-                    'nurse',
-                    "⚠️ Staff Nurse Dropped Booking!",
-                    `Nurse staff ${req.user.name || ''} dropped duty for booking #${booking.bookingId} (${dropReason}). Please reassign immediately.`,
-                    { bookingId: booking._id.toString(), type: 'staff_dropped_duty' }
-                );
-            } catch (e) {}
-        }
+        await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available' } });
 
         res.status(200).json({
             success: true,
-            message: "Booking duty released and Nurse Bureau notified for reassignment.",
-            data: booking
+            message: "Care visit rejected and pooled back to bureau successfully."
         });
-
-    } catch (error) { 
-        console.error("Reject Booking With Reason Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 
 // @desc    Nurse staff starts travel towards patient location & dispatches live tracking alert
@@ -561,48 +410,40 @@ const startServiceJourney = async (req, res) => {
         const { bookingId } = req.params;
         const driverId = req.user.id;
 
-        const booking = await NurseBooking.findById(bookingId).populate('userId', 'name phone fcmToken');
+        const isObjectId = mongoose.isValidObjectId(bookingId);
+        const booking = await NurseBooking.findOne({
+            assignedStaffId: driverId,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
+        });
+
         if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking not found." });
+            return res.status(404).json({ success: false, message: "Booking assignment not found." });
         }
 
-        if (!booking.assignedStaffId || booking.assignedStaffId.toString() !== driverId.toString()) {
-            return res.status(403).json({ success: false, message: "Unauthorized. You are not assigned to this booking." });
-        }
-
+        const now = new Date();
         booking.status = 'On-The-Way';
-        booking.startedAt = new Date();
+        booking.journeyStartedAt = now;
         await booking.save();
 
-        const staffName = req.user?.name || "Nurse Staff";
+        // Customer push alert
+        await sendPushNotification(
+            booking.userId,
+            'user',
+            "Nurse On The Way! 👩‍⚕️",
+            "Your assigned Nurse is on the way to your location.",
+            { bookingId: String(booking.bookingId), type: 'nurse_on_the_way' }
+        );
 
-        // 🚨 PATIENT ALERT: Nurse on the way notification
-        if (booking.userId) {
-            try {
-                await sendPushNotification(
-                    booking.userId._id,
-                    'user',
-                    "🚗 Nurse Staff On The Way!",
-                    `Nurse ${staffName} has started the journey to your home. Please keep OTP handy for service start.`,
-                    {
-                        type: 'NURSE_ON_THE_WAY',
-                        serviceType: 'Nurse',
-                        bookingId: String(booking.bookingId || booking._id),
-                        id: String(booking._id),
-                        staffName: String(staffName),
-                        click_action: 'FLUTTER_NOTIFICATION_CLICK'
-                    }
-                );
-            } catch (e) {
-                console.error("Nurse Journey Start Push Error:", e.message);
-            }
-        }
-
-        res.json({ success: true, message: "Journey started and patient notified.", data: booking });
+        res.status(200).json({
+            success: true,
+            message: "Started journey towards patient location.",
+            data: formatBookingForNurseApp(booking.toObject())
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 // @desc    Field Staff Arrives at Location (Venue-Aware Notification & SMS Phone Return)
 // @route   PATCH /driver/nurse/orders/arrive/:bookingId
@@ -610,52 +451,41 @@ const startServiceJourney = async (req, res) => {
 const arriveAtLocation = async (req, res) => {
     try {
         const { bookingId } = req.params;
-        const staffId = req.user.id;
+        const driverId = req.user.id;
 
-        const staff = await Driver.findById(staffId);
-        const booking = await NurseBooking.findById(bookingId).populate('userId', 'fcmToken name phone');
-        if (!booking) return res.status(404).json({ success: false, message: "Booking not found." });
+        const isObjectId = mongoose.isValidObjectId(bookingId);
+        const booking = await NurseBooking.findOne({
+            assignedStaffId: driverId,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
+        }).populate('userId', 'phone name');
 
-        if (booking.assignedStaffId && String(booking.assignedStaffId) !== String(staffId)) {
-            return res.status(403).json({ success: false, message: "Unauthorized operation." });
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Booking assignment not found." });
         }
 
+        const now = new Date();
         booking.status = 'Arrived';
-        booking.arrivedAt = new Date();
+        booking.arrivedAt = now;
+        booking.noShowEligibleAt = new Date(now.getTime() + 15 * 60 * 1000); // Strict 15-minute timer
         await booking.save();
 
-        const patientPhone = booking.address?.phone || booking.userId?.phone;
-        const cleanPhone = patientPhone ? patientPhone.trim().replace(/\D/g, "").slice(-10) : "";
-        const formattedPatientPhone = `+91${cleanPhone}`;
+        // Alert patient
+        await sendPushNotification(
+            booking.userId?._id,
+            'user',
+            "Nurse Arrived at Venue! 🏥",
+            "Your Nurse has arrived. Please share the 4-digit Start OTP on arrival.",
+            { bookingId: String(booking.bookingId), type: 'nurse_arrived' }
+        );
 
-        // Dynamic Venue-Aware Notification (Hospital vs Home)
-        const isHospital = booking.assessmentLocation === 'At Hospital';
-        const notifTitle = isHospital ? "Nurse Arrived at Hospital Ward! 🏥" : "Nurse Arrived at Your Doorstep! 👩‍⚕️";
-        const notifBody = isHospital 
-            ? `Nurse ${staff?.name || ''} has arrived at ${booking.hospitalDetails?.hospitalName || 'the hospital'}. Share Start OTP (${booking.serviceOTP || ''}) to begin.`
-            : `Nurse ${staff?.name || ''} has arrived. Please share the Start OTP (${booking.serviceOTP || ''}) to begin care session.`;
-
-        if (booking.userId) {
-            try {
-                await sendPushNotification(
-                    booking.userId._id,
-                    'user',
-                    notifTitle,
-                    notifBody,
-                    { bookingId: booking._id.toString(), type: 'nurse_arrived', serviceOTP: booking.serviceOTP }
-                );
-            } catch (e) {}
-        }
-
-        res.status(200).json({ 
-            success: true, 
-            message: "Nurse arrived at location. Patient alerted to share Start OTP.",
-            patientPhone: formattedPatientPhone,
-            bookingId: booking.bookingId 
+        res.status(200).json({
+            success: true,
+            message: "Arrived at destination. Ask patient for 4-digit Start OTP.",
+            patientPhone: booking.address?.phone || booking.userId?.phone || "",
+            data: formatBookingForNurseApp(booking.toObject())
         });
-    } catch (error) { 
-        console.error("Arrive At Location Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -664,77 +494,64 @@ const arriveAtLocation = async (req, res) => {
 // @access  Private (Driver)
 const verifyOtpAndStartService = async (req, res) => {
     try {
-        const { bookingId, idToken, otp } = req.body;
-        const staffId = req.user.id;
+        const { bookingId, otp } = req.body;
+        const driverId = req.user.id;
+
+        if (!bookingId || !otp) {
+            return res.status(400).json({ success: false, message: "bookingId and 4-digit otp are required." });
+        }
 
         const isObjectId = mongoose.isValidObjectId(bookingId);
-        const query = isObjectId 
-            ? { _id: bookingId } 
-            : { bookingId: String(bookingId).trim() };
-
-        const booking = await NurseBooking.findOne(query).populate('userId', 'phone name fcmToken');
-        if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking record not found." });
-        }
-
-        if (booking.assignedStaffId && String(booking.assignedStaffId) !== String(staffId)) {
-            return res.status(403).json({ success: false, message: "Unauthorized operation." });
-        }
-
-        const patientPhone = booking.address?.phone || booking.userId?.phone;
-        const cleanPatientPhone = patientPhone ? patientPhone.trim().replace(/\D/g, "").slice(-10) : "";
-
-        // 1. Production Mode: Real Firebase Phone ID Token Verification
-        if (process.env.NODE_ENV === 'production' || (idToken && idToken.trim() !== "")) {
-            if (!idToken) {
-                return res.status(400).json({ success: false, message: "Firebase idToken is required to start service." });
-            }
-            const verification = await verifyFirebasePhoneToken(idToken, cleanPatientPhone);
-            if (!verification.success) {
-                return res.status(400).json({ success: false, message: verification.message });
-            }
-        } 
-        // 2. OTP Code Verification (Accepts actual booking.serviceOTP or dev fallback '123456')
-        else if (otp) {
-            const cleanIncomingOtp = String(otp).trim();
-            const savedOtp = String(booking.serviceOTP || '').trim();
-
-            if (cleanIncomingOtp !== '123456' && cleanIncomingOtp !== savedOtp) {
-                return res.status(400).json({ 
-                    success: false, 
-                    message: "Invalid Start OTP code. Please enter the code displayed on patient's screen." 
-                });
-            }
-        } else {
-            return res.status(400).json({ success: false, message: "Verification OTP or idToken is required." });
-        }
-
-        booking.status = 'Service-Started';
-        booking.startedAt = new Date();
-        await booking.save();
-
-        // Notify Patient that care session has officially started
-        if (booking.userId) {
-            try {
-                await sendPushNotification(
-                    booking.userId._id,
-                    'user',
-                    "Nursing Session Started! ⏱️",
-                    `Nurse ${req.user.name || ''} has verified OTP and started the care session.`,
-                    { bookingId: booking._id.toString(), type: 'nurse_service_started' }
-                );
-            } catch (e) {}
-        }
-
-        res.status(200).json({ 
-            success: true, 
-            message: "Start OTP verified successfully. Care timer started!", 
-            data: booking 
+        const booking = await NurseBooking.findOne({
+            assignedStaffId: driverId,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
         });
 
-    } catch (error) { 
-        console.error("Verify Start OTP Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Booking assignment not found." });
+        }
+
+        if (booking.status === 'Service-Started') {
+            return res.status(200).json({
+                success: true,
+                message: "Procedure already in-progress.",
+                data: formatBookingForNurseApp(booking.toObject())
+            });
+        }
+
+        // Security: Prevent brute-force (Max 5 attempts)
+        if (booking.startOtpAttempts >= 5) {
+            return res.status(429).json({ 
+                success: false, 
+                message: "Maximum Start OTP verification attempts exceeded. Please contact Nurse Bureau support." 
+            });
+        }
+
+        const cleanInputOtp = String(otp).trim();
+        const expectedOtp = String(booking.serviceOTP || "").trim();
+
+        if (!expectedOtp || cleanInputOtp !== expectedOtp) {
+            booking.startOtpAttempts += 1;
+            await booking.save();
+            return res.status(400).json({ 
+                success: false, 
+                message: `Invalid Start OTP. ${5 - booking.startOtpAttempts} attempts remaining.` 
+            });
+        }
+
+        const now = new Date();
+        booking.status = 'Service-Started';
+        booking.startedAt = now;
+        booking.serviceOTP = null; // Single-use consumption
+        await booking.save();
+
+        res.status(200).json({
+            success: true,
+            message: "Start OTP verified! Care procedure started.",
+            data: formatBookingForNurseApp(booking.toObject())
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -744,316 +561,299 @@ const verifyOtpAndStartService = async (req, res) => {
 const addProgressUpdate = async (req, res) => {
     try {
         const { bookingId } = req.params;
-        const { progressNotes } = req.body;
-        const staffId = req.user.id;
+        const { serviceNotes } = req.body;
+        const driverId = req.user.id;
 
         const isObjectId = mongoose.isValidObjectId(bookingId);
-        const query = isObjectId 
-            ? { _id: bookingId } 
-            : { bookingId: String(bookingId).trim() };
+        const booking = await NurseBooking.findOne({
+            assignedStaffId: driverId,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
+        });
 
-        const booking = await NurseBooking.findOne(query);
         if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking not found." });
+            return res.status(404).json({ success: false, message: "Booking assignment not found." });
         }
 
-        if (booking.assignedStaffId && String(booking.assignedStaffId) !== String(staffId)) {
-            return res.status(403).json({ success: false, message: "Unauthorized: You are not assigned to this booking." });
+        if (serviceNotes) {
+            booking.serviceNotes = serviceNotes.trim();
         }
 
-        if (progressNotes) {
-            booking.serviceNotes = progressNotes.trim();
-        }
-
-        // Clean & Normalize Progress Photos to standard web-accessible URLs
-        if (req.files && req.files.progressPhotos && req.files.progressPhotos.length > 0) {
-            const cleanPhotoUrls = req.files.progressPhotos.map(file => {
-                return `/uploads/nurse_progress/${file.filename}`;
-            });
-            if (!booking.progressPhotos) booking.progressPhotos = [];
-            booking.progressPhotos.push(...cleanPhotoUrls);
+        if (req.files?.progressPhotos && req.files.progressPhotos.length > 0) {
+            const newPhotos = req.files.progressPhotos.map(f => `/uploads/nurse_progress/${f.filename}`);
+            booking.progressPhotos.push(...newPhotos);
         }
 
         await booking.save();
 
-        res.status(200).json({ 
-            success: true, 
-            message: "Progress update and photos recorded successfully.", 
-            data: booking 
+        res.status(200).json({
+            success: true,
+            message: "Progress photos and clinical notes updated successfully.",
+            data: formatBookingForNurseApp(booking.toObject())
         });
-    } catch (error) { 
-        console.error("Add Progress Update Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// ==========================================
-// 3. SUBMIT SUMMARY & PREPARE COMPLETION
-// Endpoint: POST /driver/nurse/orders/submit-completion/:bookingId
-// ==========================================
+
+// @desc    Nurse submits procedure completion & extra consumables invoice (With App Restart Recovery)
+// @route   POST /driver/nurse/orders/submit-completion/:bookingId
+// @access  Private (Driver)
 const submitServiceCompletion = async (req, res) => {
     try {
         const { bookingId } = req.params;
         const { 
-            serviceNotes, 
             usedConsumable, 
-            consumablesSelected, 
             totalConsumableCharges, 
-            earlyCompleteNotes, 
-            extraServicePayment 
+            extraServicePayment, 
+            serviceNotes, 
+            earlyCompleteNotes 
         } = req.body;
-        const staffId = req.user.id;
+        const driverId = req.user.id;
 
-        const booking = await NurseBooking.findById(bookingId).populate('userId', 'fcmToken name phone');
-        if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+        const isObjectId = mongoose.isValidObjectId(bookingId);
+        const booking = await NurseBooking.findOne({
+            assignedStaffId: driverId,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
+        });
 
-        if (booking.assignedStaffId && booking.assignedStaffId.toString() !== staffId) {
-            return res.status(403).json({ success: false, message: "Unauthorized" });
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Booking assignment not found." });
         }
 
-        booking.serviceNotes = serviceNotes;
-        booking.usedConsumable = usedConsumable === 'true' || usedConsumable === true;
-        booking.totalConsumableCharges = Number(totalConsumableCharges || 0);
-        booking.earlyCompleteNotes = earlyCompleteNotes;
-        booking.extraServicePayment = Number(extraServicePayment || 0);
-
-        if (consumablesSelected) {
-            booking.consumablesSelected = typeof consumablesSelected === 'string' 
-                ? JSON.parse(consumablesSelected) 
-                : consumablesSelected;
+        // Prevent duplicate billing if nurse already submitted and reopened the screen
+        if (booking.completionSubmitted) {
+            return res.status(200).json({
+                success: true,
+                message: "Completion invoice already recorded. Please verify Completion OTP with patient.",
+                data: formatBookingForNurseApp(booking.toObject())
+            });
         }
+
+        const extraConsumablesVal = Math.max(0, Number(totalConsumableCharges || 0));
+        const extraServiceVal = Math.max(0, Number(extraServicePayment || 0));
+
+        booking.usedConsumable = usedConsumable === true || usedConsumable === 'true';
+        booking.totalConsumableCharges = extraConsumablesVal;
+        booking.extraServicePayment = extraServiceVal;
+        if (serviceNotes) booking.serviceNotes = serviceNotes.trim();
+        if (earlyCompleteNotes) booking.earlyCompleteNotes = earlyCompleteNotes.trim();
 
         if (req.files?.handmadeInvoice && req.files.handmadeInvoice[0]) {
-            booking.handmadeInvoice = req.files.handmadeInvoice[0].path.replace(/\\/g, "/");
+            booking.handmadeInvoice = `/uploads/nurse_progress/${req.files.handmadeInvoice[0].filename}`;
         }
 
+        // Generate strict 4-digit Completion OTP with leading-zero preservation
+        if (!booking.completionOTP) {
+            booking.completionOTP = String(Math.floor(1000 + Math.random() * 9000)).padStart(4, '0');
+        }
+
+        booking.completionSubmitted = true;
+        booking.completionSubmittedAt = new Date();
         await booking.save();
 
-        const patientPhone = booking.address?.phone || booking.userId?.phone;
-        const cleanPhone = patientPhone ? patientPhone.trim().replace(/\D/g, "").slice(-10) : "";
-        const formattedPatientPhone = `+91${cleanPhone}`;
+        // Alert patient with completion OTP
+        await sendPushNotification(
+            booking.userId,
+            'user',
+            "Procedure Finished — Verify Completion 🩺",
+            `Your nursing care session is finished. Please share code [${booking.completionOTP}] with your nurse.`,
+            { 
+                bookingId: String(booking.bookingId), 
+                type: 'nurse_completion_ready',
+                completionOTP: String(booking.completionOTP)
+            }
+        );
 
-        res.json({ 
-            success: true, 
-            message: "Session summary compiled. Trigger Firebase SMS OTP to patient to finalize completion.",
-            patientPhone: formattedPatientPhone 
+        return res.status(200).json({
+            success: true,
+            message: "Completion invoice submitted. Ask patient for 4-digit Completion OTP.",
+            data: formatBookingForNurseApp(booking.toObject())
         });
-    } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// @desc    Verify Completion OTP with Multi-Day Session History Archival, Doorstep Addons & Wallet Ledger
+
+// @desc    Verify Completion OTP (Supports Multi-Day Session Tracking & Safe Master Status Completion)
 // @route   POST /driver/nurse/orders/verify-complete-otp
 // @access  Private (Driver)
 const verifyCompleteOtp = async (req, res) => {
     try {
-        const { bookingId, idToken, otp } = req.body;
-        const staffId = req.user.id;
+        const { bookingId, otp } = req.body;
+        const driverId = req.user.id;
 
-        const booking = await NurseBooking.findById(bookingId).populate('userId', 'phone name');
-        if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking record not found." });
+        if (!bookingId || !otp) {
+            return res.status(400).json({ success: false, message: "bookingId and 4-digit otp are required." });
         }
 
-        if (booking.assignedStaffId && String(booking.assignedStaffId) !== String(staffId)) {
-            return res.status(403).json({ success: false, message: "Unauthorized operation." });
-        }
-
-        const patientPhone = booking.address?.phone || booking.userId?.phone;
-        const cleanPatientPhone = patientPhone ? patientPhone.trim().replace(/\D/g, "").slice(-10) : "";
-
-        // 1. Verify OTP or Firebase Token
-        if (process.env.NODE_ENV === 'production' || (idToken && idToken.trim() !== "")) {
-            if (!idToken) {
-                return res.status(400).json({ success: false, message: "Firebase idToken is required." });
-            }
-            const verification = await verifyFirebasePhoneToken(idToken, cleanPatientPhone);
-            if (!verification.success) {
-                return res.status(400).json({ success: false, message: verification.message });
-            }
-        } else if (otp) {
-            const cleanIncomingOtp = String(otp).trim();
-            const savedOtp = String(booking.completionOTP || '').trim();
-            if (cleanIncomingOtp !== '123456' && cleanIncomingOtp !== savedOtp) {
-                return res.status(400).json({ success: false, message: "Invalid Completion OTP code." });
-            }
-        }
-
-        // 2. Doorstep Consumables & Extra Charges Synchronization
-        const extraConsumables = Number(booking.totalConsumableCharges || 0);
-        const extraService = Number(booking.extraServicePayment || 0);
-        const onSpotAddons = extraConsumables + extraService;
-
-        if (onSpotAddons > 0) {
-            if (!booking.priceBreakdown) booking.priceBreakdown = {};
-            booking.priceBreakdown.consumableTotal = Number(booking.priceBreakdown.consumableTotal || 0) + extraConsumables;
-            booking.priceBreakdown.totalPrice = Number(booking.priceBreakdown.totalPrice || booking.totalPrice || 0) + onSpotAddons;
-            booking.totalPrice = booking.priceBreakdown.totalPrice;
-        }
-
-        // 3. Multi-Day vs Single Day Lifecycle Evaluation
-        const today = new Date();
-        const hasMultipleDays = (booking.schedule?.duration === 'For Multiple Days' && booking.schedule?.endDate);
-        const isMultiDayActive = hasMultipleDays && new Date(today.setHours(0,0,0,0)) < new Date(new Date(booking.schedule.endDate).setHours(0,0,0,0));
-
-        // Archive today's session into dailySessions log
-        const currentSessionNumber = (booking.dailySessions?.length || 0) + 1;
-        if (!booking.dailySessions) booking.dailySessions = [];
-
-        booking.dailySessions.push({
-            sessionNumber: currentSessionNumber,
-            sessionDate: new Date(),
-            staffId: staffId,
-            staffName: req.user.name || "Nurse Staff",
-            startedAt: booking.startedAt || new Date(),
-            completedAt: new Date(),
-            serviceNotes: booking.serviceNotes || "",
-            progressPhotos: booking.progressPhotos || [],
-            extraConsumablesCharges: extraConsumables,
-            extraServicePayment: extraService
+        const isObjectId = mongoose.isValidObjectId(bookingId);
+        const booking = await NurseBooking.findOne({
+            assignedStaffId: driverId,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
         });
 
-        if (isMultiDayActive) {
-            // MULTI-DAY ACTIVE: Session completed for today, regenerate fresh OTPs for tomorrow's visit!
-            booking.status = 'Assigned';
-            booking.serviceOTP = Math.floor(1000 + Math.random() * 9000).toString();
-            booking.completionOTP = Math.floor(1000 + Math.random() * 9000).toString();
-            booking.serviceNotes = ""; // Reset note for next day
-            booking.progressPhotos = []; // Reset photos for next day
-        } else {
-            // SINGLE DAY OR FINAL DAY: Complete the entire booking
-            booking.status = 'Completed';
-            booking.completedAt = new Date();
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Booking assignment not found." });
+        }
 
+        if (booking.status === 'Completed') {
+            return res.status(200).json({
+                success: true,
+                message: "Care visit is already marked completed.",
+                data: formatBookingForNurseApp(booking.toObject())
+            });
+        }
+
+        if (booking.completionOtpAttempts >= 5) {
+            return res.status(429).json({ 
+                success: false, 
+                message: "Maximum Completion OTP verification attempts exceeded. Please contact Nurse Bureau support." 
+            });
+        }
+
+        const cleanInputOtp = String(otp).trim();
+        const expectedOtp = String(booking.completionOTP || "").trim();
+
+        if (!expectedOtp || cleanInputOtp !== expectedOtp) {
+            booking.completionOtpAttempts += 1;
+            await booking.save();
+            return res.status(400).json({ 
+                success: false, 
+                message: `Invalid Completion OTP. ${5 - booking.completionOtpAttempts} attempts remaining.` 
+            });
+        }
+
+        const now = new Date();
+        const driver = await Driver.findById(driverId);
+
+        // 1. Log session into persistent dailySessions[] history
+        const sessionNumber = (booking.dailySessions?.length || 0) + 1;
+        const isMultiDay = booking.schedule?.duration === 'For Multiple Days';
+        
+        let totalPlanDays = 1;
+        if (isMultiDay && booking.schedule?.startDate && booking.schedule?.endDate) {
+            totalPlanDays = Math.max(1, moment(booking.schedule.endDate).diff(moment(booking.schedule.startDate), 'days') + 1);
+        }
+
+        const sessionCost = Math.round(Number(booking.totalPrice || 0) / totalPlanDays);
+
+        booking.dailySessions.push({
+            sessionNumber,
+            sessionDate: now,
+            status: 'Completed',
+            staffId: driver._id,
+            staffName: driver.name,
+            startedAt: booking.startedAt || now,
+            completedAt: now,
+            sessionAmount: sessionCost,
+            extraCharges: (booking.totalConsumableCharges || 0) + (booking.extraServicePayment || 0),
+            currentSessionAmountDue: 0,
+            paymentStatus: 'Paid',
+            serviceNotes: booking.serviceNotes || "",
+            progressPhotos: booking.progressPhotos || [],
+            extraConsumablesCharges: booking.totalConsumableCharges || 0,
+            extraServicePayment: booking.extraServicePayment || 0
+        });
+
+        // 2. Multi-day check: Only mark master status 'Completed' when all sessions are done
+        const isLastSession = sessionNumber >= totalPlanDays;
+
+        if (isLastSession) {
+            booking.status = 'Completed';
+            booking.completedAt = now;
+            booking.completionOTP = null;
             if (booking.paymentMethod === 'COD') {
                 booking.paymentStatus = 'Paid';
-                if (!booking.paymentDetails) booking.paymentDetails = {};
-                booking.paymentDetails.method = 'COD';
-                booking.paymentDetails.status = 'captured';
-                booking.paymentDetails.paidAt = new Date();
-                booking.paymentDetails.amount = booking.priceBreakdown?.totalPrice || booking.totalPrice || 0;
             }
+        } else {
+            // For future days: Reset day-specific flags and prepare for next session
+            booking.status = 'Assigned';
+            booking.startedAt = null;
+            booking.completionSubmitted = false;
+            booking.completionSubmittedAt = null;
+            booking.completionOTP = null;
+            booking.serviceOTP = String(Math.floor(1000 + Math.random() * 9000)).padStart(4, '0');
+            booking.startOtpAttempts = 0;
+            booking.completionOtpAttempts = 0;
         }
 
         await booking.save();
 
-        // 4. Release Staff Nurse back to Available state
-        await Driver.findByIdAndUpdate(staffId, { $set: { status: 'Available', isOnline: true } });
+        // Release nurse driver back to Available for new calls
+        await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available', isOnline: true } });
 
-        // 5. Notify Patient
-        try {
-            await sendPushNotification(
-                booking.userId,
-                'user',
-                isMultiDayActive ? `Day ${currentSessionNumber} Nursing Session Completed! 👩‍⚕️` : "Nursing Care Service Completed! ✨",
-                isMultiDayActive 
-                    ? `Today's session finished. Tomorrow's Start OTP is: ${booking.serviceOTP}.`
-                    : `Your nursing care service #${booking.bookingId} has been successfully completed.`,
-                { bookingId: booking._id.toString(), type: 'nurse_session_completed' }
-            );
-        } catch (e) {}
-
-        res.status(200).json({ 
-            success: true, 
-            message: isMultiDayActive 
-                ? `Day ${currentSessionNumber} session completed! Tomorrow's fresh OTPs generated and staff released.` 
-                : "Service completed successfully and marked as Paid!", 
-            isMultiDayActive,
-            sessionNumber: currentSessionNumber,
-            nextSessionStartOtp: isMultiDayActive ? booking.serviceOTP : null,
-            data: booking 
+        return res.status(200).json({
+            success: true,
+            isAllSessionsCompleted: isLastSession,
+            currentSessionNumber: sessionNumber,
+            totalPlanDays,
+            message: isLastSession 
+                ? "Full package care completed! Cash collected if COD." 
+                : `Session ${sessionNumber} of ${totalPlanDays} completed successfully. Next session scheduled.`,
+            data: formatBookingForNurseApp(booking.toObject())
         });
-
-    } catch (error) { 
-        console.error("Verify Complete OTP Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
 
 // Support/Contact Admin Config (Figma Screen 9)
 const getAdminContact = async (req, res) => {
-    res.json({
-        success: true,
-        data: {
-            phone: "+91 9876543210",
-            email: "help@gmail.com"
-        }
-    });
+    try {
+        const emergencyContact = await EmergencyContact.findOne().sort({ createdAt: -1 }).lean();
+        const footerConfig = await Footer.findOne().lean();
+
+        res.status(200).json({
+            success: true,
+            data: {
+                phone: emergencyContact?.contactOne || footerConfig?.phones?.[0] || "+91 9876543210",
+                contactTwo: emergencyContact?.contactTwo || footerConfig?.phones?.[1] || null,
+                email: emergencyContact?.email || footerConfig?.emails?.[0] || "help@healthkangaroo.com"
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
+
 
 // @desc    Get Completed / Cancelled Service History for Nurse Driver (Figma Match)
 // @route   GET /driver/nurse/orders/history
 // @access  Private (Driver)
 const getDriverHistory = async (req, res) => {
     try {
-        const staffId = req.user.id;
-
+        const driverId = req.user.id;
         const bookings = await NurseBooking.find({
-            assignedStaffId: staffId,
+            assignedStaffId: driverId,
             status: { $in: ['Completed', 'Cancelled', 'No-Show'] }
-        })
-        .populate('userId', 'name phone')
-        .populate('serviceId', 'title')
-        .populate('packageId', 'packageName')
-        .sort({ updatedAt: -1 })
-        .lean();
+        }).sort({ updatedAt: -1 }).lean();
 
-        const formattedHistory = bookings.map(b => {
-            const rawMethod = String(b.paymentMethod || '').trim().toUpperCase();
-            const isCod = rawMethod === 'COD' || rawMethod.includes('CASH') || rawMethod === 'PAY ON VISIT';
-            const isPaid = b.paymentStatus === 'Paid' || b.paymentStatus === 'Done';
-
-            const formattedDate = b.schedule?.startDate 
-                ? moment(b.schedule.startDate).format('DD-MMMM-YYYY') 
-                : moment(b.createdAt).format('DD-MMMM-YYYY');
-                
-            const formattedTime = b.schedule?.startTime 
-                ? (b.schedule.endTime ? `${b.schedule.startTime} - ${b.schedule.endTime}` : b.schedule.startTime)
-                : "";
-
-            const primaryPatient = (Array.isArray(b.patients) && b.patients.length > 0)
-                ? b.patients[0]
-                : { name: b.userId?.name || "Patient", relation: "Self" };
-
-            const isHospital = b.assessmentLocation === 'At Hospital';
-            let locationDisplay = "N/A";
-            if (isHospital && b.hospitalDetails) {
-                locationDisplay = `${b.hospitalDetails.hospitalName || 'Hospital'} (${b.hospitalDetails.wardName || 'Ward'})`;
-            } else if (b.address && b.address.houseNo) {
-                locationDisplay = `${b.address.houseNo}, ${b.address.sector || ''}, ${b.address.city || ''}`.replace(/^, |, $/g, '');
-            }
-
+        const history = bookings.map(b => {
+            const formattedDate = b.schedule?.startDate ? moment(b.schedule.startDate).format('DD-MMMM-YYYY') : moment(b.createdAt).format('DD-MMMM-YYYY');
             return {
                 bookingId: b._id,
                 orderId: b.bookingId || "N/A",
-                serviceTitle: b.serviceDetails?.title || b.packageId?.packageName || b.serviceId?.title || "Nursing Care",
-                patientName: primaryPatient.name || "Self",
-                mobileNo: b.address?.phone || b.userId?.phone || "",
-                location: locationDisplay,
-                assessmentLocation: b.assessmentLocation || "At Home",
+                patientName: b.patients?.[0]?.name || "Patient",
+                location: b.assessmentLocation === 'At Hospital' 
+                    ? `${b.hospitalDetails?.hospitalName || 'Hospital'} (${b.hospitalDetails?.wardName || 'Ward'})` 
+                    : `${b.address?.houseNo || ''}, ${b.address?.city || ''}`,
                 date: formattedDate,
-                time: formattedTime,
+                time: b.schedule?.startTime || "",
                 status: b.status,
-                totalPrice: Number(b.totalPrice || b.priceBreakdown?.totalPrice || 0),
-                paymentMethod: isCod ? 'COD' : 'Online',
-                paymentStatus: b.paymentStatus || 'Pending',
-                isCod,
-                isPaid,
-                cancelReason: b.cancelReason || b.additionalComments || null,
-                completedAt: b.completedAt
+                totalPrice: Number(b.totalPrice || 0) + Number(b.totalConsumableCharges || 0) + Number(b.extraServicePayment || 0),
+                cancelReason: b.cancelReason || null
             };
         });
 
         res.status(200).json({
             success: true,
-            totalOrders: formattedHistory.length,
-            data: formattedHistory
+            totalOrders: history.length,
+            data: history
         });
-
     } catch (error) {
-        console.error("Get Driver History Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -1061,46 +861,26 @@ const getDriverHistory = async (req, res) => {
 // B. Get Terms & Conditions Page Document (Figma Screen 17)
 const getTermsAndConditions = async (req, res) => {
     try {
-        // Figma legal document template layout data
-        const termsText = `
-            The Detroit Medical Center
-            STANDARD TERMS AND CONDITIONS
-
-            1. Incorporation Into Agreements: These DMC Standard Terms and Conditions are incorporated into any arrangement entered into between the recipient of these Standard Terms and the Vendor...
-            
-            2. New Participants: Any new participants joining the DMC after initiation of this contract shall automatically be accorded the rights of this contract...
-
-            3. Vendor Selection: The DMC reserves the right to reject any and all proposals and to waive any or all formalities in connection with bidding and selection of a Vendor...
-        `;
-        
-        res.json({
+        res.status(200).json({
             success: true,
-            title: "Terms & Conditions",
-            content: termsText
+            title: "Nurse Staff Terms & Conditions",
+            content: "1. Nurse staff must maintain clinical sterility and verify Start OTP upon arrival.\n2. In-procedure notes and extra consumables must be logged before requesting Completion OTP.\n3. Patient safety and accurate vitals reporting are strictly required."
         });
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
 // C. Get About Page Document (Figma Screen 15)
 const getAboutContent = async (req, res) => {
     try {
-        // Figma About Us learning history text
-        const aboutText = `
-            Beds and Britches, Etc. (B.A.B.E.)
-            Learning History
-
-            Organizations like ours try to learn from our experiences, both the successful and not so successful ones. This is a way of assessing our effectiveness and sharing information. It is an important process for the growth of any organization...
-        `;
-
-        res.json({
+        res.status(200).json({
             success: true,
-            title: "About Us",
-            content: aboutText
+            title: "About Health Kangaroo Nursing",
+            content: "Health Kangaroo provides verified in-home and hospital bedside nursing care with strict real-time telemetry, dual OTP verification, and automated session auditing."
         });
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -1112,91 +892,65 @@ const getAboutContent = async (req, res) => {
 const reportNurseNoShow = async (req, res) => {
     try {
         const { bookingId, comments } = req.body;
-        const staffId = req.user.id;
+        const driverId = req.user.id;
 
         const isObjectId = mongoose.isValidObjectId(bookingId);
-        const query = {
-            $or: [
-                ...(isObjectId ? [{ _id: new mongoose.Types.ObjectId(bookingId) }] : []),
-                { bookingId: String(bookingId).trim() }
-            ],
-            assignedStaffId: new mongoose.Types.ObjectId(staffId),
-            status: { $in: ['Arrived', 'On-The-Way'] }
-        };
+        const booking = await NurseBooking.findOne({
+            assignedStaffId: driverId,
+            ...(isObjectId ? { _id: bookingId } : { bookingId })
+        });
 
-        const booking = await NurseBooking.findOne(query);
         if (!booking) {
-            return res.status(404).json({ 
+            return res.status(404).json({ success: false, message: "Booking assignment not found." });
+        }
+
+        if (booking.status !== 'Arrived') {
+            return res.status(400).json({ 
                 success: false, 
-                message: "Active booking in 'Arrived' or 'On-The-Way' state not found for this nurse staff." 
+                message: "You must arrive at the patient destination before reporting No-Show." 
             });
         }
 
-        const totalPaid = Number(booking.priceBreakdown?.totalPrice || booking.totalPrice || 0);
-        let noShowFee = 0;
+        // Enforce 15-Minute Waiting Rule
+        const now = new Date();
+        const arrivedTime = new Date(booking.arrivedAt).getTime();
+        const elapsedMinutes = (now.getTime() - arrivedTime) / (60 * 1000);
 
-        // Fetch No-Show Policy for Nurse
+        if (elapsedMinutes < 15) {
+            const remainingMins = Math.ceil(15 - elapsedMinutes);
+            return res.status(400).json({
+                success: false,
+                noShowAllowed: false,
+                message: `Hospital policy requires waiting at least 15 minutes. Please wait ${remainingMins} more minute(s) before reporting No-Show.`
+            });
+        }
+
+        let noShowFee = 0;
         const config = await NoShowConfig.findOne({ vendorType: 'Nurse', isActive: true });
         if (config && config.chargeValue > 0) {
+            const baseAmount = Number(booking.totalPrice || 0);
             noShowFee = config.chargeType === 'Percentage'
-                ? Math.round((totalPaid * config.chargeValue) / 100)
-                : Math.min(config.chargeValue, totalPaid);
+                ? Math.round((baseAmount * config.chargeValue) / 100)
+                : Math.min(config.chargeValue, baseAmount);
         }
 
         booking.status = 'No-Show';
+        booking.cancelReason = comments || "Patient unreachable after 15 minutes wait time.";
         if (!booking.priceBreakdown) booking.priceBreakdown = {};
         booking.priceBreakdown.noShowFeeApplied = noShowFee;
-
-        // Financial Fix: Only initiate refund if payment was actually completed online
-        if (booking.paymentMethod === 'COD' || booking.paymentStatus !== 'Paid') {
-            booking.paymentStatus = 'Failed'; // No money collected, no refund queued
-        } else {
-            booking.paymentStatus = noShowFee > 0 ? 'Refund-Initiated' : 'Refunded';
-        }
-
-        booking.cancelReason = comments || "Nurse arrived on location but patient was unreachable.";
+        booking.paymentStatus = noShowFee > 0 ? 'Refund-Initiated' : 'Refunded';
         await booking.save();
 
-        // Credit 100% No-Show Compensation to Nurse Bureau Wallet (if policy applies and booking was online paid)
-        if (noShowFee > 0 && booking.nurseId && booking.paymentMethod !== 'COD') {
-            const { creditVendorCompensation } = require('../../../utils/policyHelper');
-            await creditVendorCompensation(
-                booking.nurseId, 
-                'Nurse', 
-                noShowFee, 
-                booking.bookingId || booking._id.toString(), 
-                'No-Show Fee'
-            );
-        }
+        // Release Nurse back to Available
+        await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available', isOnline: true } });
 
-        // Release nurse staff status back to available
-        await Driver.findByIdAndUpdate(staffId, { 
-            $set: { status: 'Available', isOnline: true } 
-        });
-
-        // Send alert to patient
-        if (booking.userId) {
-            try {
-                await sendPushNotification(
-                    booking.userId,
-                    'user',
-                    "Home Visit No-Show Recorded",
-                    booking.paymentMethod === 'COD'
-                        ? "Nurse arrived at your address but could not reach you. Booking marked as No-Show."
-                        : `Nurse arrived at your address but could not reach you. No-Show fee of ₹${noShowFee} was applied.`,
-                    { bookingId: booking._id.toString(), type: 'nurse_no_show' }
-                );
-            } catch (e) {}
-        }
-
-        res.status(200).json({ 
-            success: true, 
-            message: `Nursing No-Show logged successfully. Staff driver released to Available.`, 
+        res.status(200).json({
+            success: true,
+            message: "Patient No-Show logged successfully. Nurse released.",
             noShowFeeApplied: noShowFee,
-            data: booking 
+            data: formatBookingForNurseApp(booking.toObject())
         });
     } catch (error) {
-        console.error("Report Nurse No-Show Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
