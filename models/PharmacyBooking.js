@@ -186,6 +186,8 @@ const pharmacyBookingSchema = new mongoose.Schema({
 
 
 }, { timestamps: true });
+pharmacyBookingSchema.index({ driverId: 1, status: 1, deliveryStatus: 1 });
+pharmacyBookingSchema.index({ driverId: 1, createdAt: -1 });
 
 
 module.exports = mongoose.model('PharmacyBooking', pharmacyBookingSchema);

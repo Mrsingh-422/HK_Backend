@@ -1,3 +1,4 @@
+// models/LabBooking.js
 const mongoose = require('mongoose');
 
 const labBookingSchema = new mongoose.Schema({
@@ -189,5 +190,8 @@ const labBookingSchema = new mongoose.Schema({
 
 
 }, { timestamps: true });
+
+labBookingSchema.index({ phlebotomistId: 1, status: 1 });
+labBookingSchema.index({ phlebotomistId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('LabBooking', labBookingSchema);

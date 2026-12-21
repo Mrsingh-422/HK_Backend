@@ -216,5 +216,6 @@ nurseBookingSchema.index({ nurseId: 1, status: 1 });
 nurseBookingSchema.index({ "schedule.startDate": 1, "schedule.endDate": 1 });
 nurseBookingSchema.index({ userId: 1 });
 nurseBookingSchema.index({ assignedStaffId: 1, status: 1 });
+nurseBookingSchema.index({ assignedStaffId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('NurseBooking', nurseBookingSchema);

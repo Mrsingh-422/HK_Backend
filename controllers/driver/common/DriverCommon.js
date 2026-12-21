@@ -1,4 +1,5 @@
 // controllers/driver/common/DriverCommon.js
+const bcrypt = require('bcryptjs');
 const Driver = require('../../../models/Driver');
 const DriverNotification = require('../../../models/DriverNotification');
 
@@ -69,51 +70,115 @@ const markNotificationAsRead = async (req, res) => {
     }
 };
 
-// 4. UPDATE DRIVER FCM TOKEN (When App Refreshes Token)
-// Endpoint: PATCH /driver/common/fcm-token
+// @desc    Update Driver FCM Token (Unbinds duplicate devices for notification isolation)
+// @route   PATCH /driver/common/fcm-token
+// @access  Private (Driver)
 const updateDriverFcmToken = async (req, res) => {
     try {
         const { fcmToken } = req.body;
         const driverId = req.user.id;
 
-        if (!fcmToken) {
+        if (!fcmToken || String(fcmToken).trim() === "") {
             return res.status(400).json({ success: false, message: "fcmToken is required." });
         }
 
-        await Driver.findByIdAndUpdate(driverId, { $set: { fcmToken } });
+        const cleanToken = String(fcmToken).trim();
 
-        res.json({ success: true, message: "Driver FCM Token updated successfully." });
+        // CM-01 Fix: Unbind token from any other driver to prevent stale notification cross-talk
+        await Driver.updateMany(
+            { fcmToken: cleanToken, _id: { $ne: driverId } },
+            { $set: { fcmToken: null } }
+        );
+
+        await Driver.findByIdAndUpdate(driverId, { $set: { fcmToken: cleanToken } });
+
+        return res.status(200).json({ 
+            success: true, 
+            message: "Driver FCM Token updated and bound to current active session." 
+        });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
-};
+};  
 
-// 5. DRIVER LOGOUT (Invalidate Session & Clear FCM Token)
-// Endpoint: POST /driver/common/logout
+// @desc    Driver Logout (Revokes FCM token, invalidates auth, resets status and stops tracking)
+// @route   POST /driver/common/logout
+// @access  Private (Driver)
 const logoutDriver = async (req, res) => {
     try {
         const driverId = req.user.id;
 
+        // CM-02 Fix: Invalidate session token, clear FCM token, turn off availability and clear active GPS tracking
         await Driver.findByIdAndUpdate(driverId, { 
             $set: { 
                 token: null, 
                 fcmToken: null, 
                 status: 'Offline',
-                isOnline: false 
+                isOnline: false,
+                'location.lat': 0,
+                'location.lng': 0
             } 
         });
 
-        res.json({ success: true, message: "Driver logged out successfully." });
+        return res.status(200).json({ 
+            success: true, 
+            message: "Logged out successfully." 
+        });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
+// @desc    Self-Service Password Change for Driver Roles (Pharmacy, Lab, Nurse)
+// @route   PATCH /driver/common/change-password
+// @access  Private (Driver)
+const changeDriverPasswordCommon = async (req, res) => {
+    try {
+        const { oldPassword, newPassword } = req.body;
+        const driverId = req.user.id;
+
+        if (!oldPassword || !newPassword) {
+            return res.status(400).json({ 
+                success: false, 
+                message: "Both oldPassword and newPassword are required." 
+            });
+        }
+
+        if (String(newPassword).length < 6) {
+            return res.status(400).json({ 
+                success: false, 
+                message: "New password must be at least 6 characters long." 
+            });
+        }
+
+        const driver = await Driver.findById(driverId).select('+password');
+        if (!driver) {
+            return res.status(404).json({ success: false, message: "Driver account not found." });
+        }
+
+        const isMatch = await bcrypt.compare(String(oldPassword), driver.password);
+        if (!isMatch) {
+            return res.status(400).json({ success: false, message: "Old password does not match." });
+        }
+
+        driver.password = await bcrypt.hash(String(newPassword), 10);
+        driver.token = null; // Invalidate current session tokens
+        await driver.save();
+
+        return res.status(200).json({ 
+            success: true, 
+            message: "Password updated successfully." 
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 
 module.exports = {
     updateDriverLocation,
     getDriverNotifications,
     markNotificationAsRead,
     updateDriverFcmToken,
-    logoutDriver
+    logoutDriver,
+    changeDriverPasswordCommon
 };

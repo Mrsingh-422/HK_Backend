@@ -1,3 +1,4 @@
+// models/Driver.js
 const mongoose = require('mongoose');
 
 const driverSchema = new mongoose.Schema({
@@ -49,5 +50,7 @@ fcmToken: {
 }
 
 }, { timestamps: true });
+driverSchema.index({ fcmToken: 1 });
+driverSchema.index({ vendorId: 1, vendorType: 1, status: 1 });
 
 module.exports = mongoose.model('Driver', driverSchema);  

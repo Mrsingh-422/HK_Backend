@@ -82,8 +82,9 @@ const registerDriver = async (req, res) => {
     }
 };
 
-// LOGIN DRIVER (Username ya Phone + fcmToken capture)
-// Endpoint: POST /provider/driver/login
+// @desc    Login Driver (Unbinds stale FCM tokens from other drivers on shared devices)
+// @route   POST /provider/driver/login
+// @access  Public
 const loginDriver = async (req, res) => {
     try {
         const { identifier, password, fcmToken } = req.body;
@@ -92,11 +93,14 @@ const loginDriver = async (req, res) => {
             return res.status(400).json({ success: false, message: "Username/Phone and Password are required" });
         }
 
+        const cleanIdentifier = String(identifier).trim();
+        const cleanPhone = cleanIdentifier.replace(/\D/g, "").slice(-10);
+
         // Find by Username or Phone
         const driver = await Driver.findOne({
             $or: [
-                { username: identifier.trim() },
-                { phone: identifier.trim().replace(/\D/g, "").slice(-10) }
+                { username: cleanIdentifier },
+                { phone: cleanPhone }
             ]
         }).select('+password');
 
@@ -104,7 +108,7 @@ const loginDriver = async (req, res) => {
             return res.status(400).json({ success: false, message: "Invalid credentials" });
         }
 
-        // 🚨 Block login if Driver is suspended/inactive
+        // Block login if Driver is suspended/inactive
         if (driver.isActive === false) {
             return res.status(403).json({ 
                 success: false, 
@@ -126,23 +130,41 @@ const loginDriver = async (req, res) => {
             driver.token = token;
         }
 
-        // 🚨 CRITICAL FIX: Save mobile device FCM Token for real-time order alerts
-        if (fcmToken) {
-            driver.fcmToken = fcmToken;
+        // CM-01 Fix: Unbind this FCM token from any other driver record before binding
+        if (fcmToken && String(fcmToken).trim() !== "") {
+            const cleanFcmToken = String(fcmToken).trim();
+            await Driver.updateMany(
+                { fcmToken: cleanFcmToken, _id: { $ne: driver._id } },
+                { $set: { fcmToken: null } }
+            );
+            driver.fcmToken = cleanFcmToken;
         }
+
         await driver.save();
 
         driver.password = undefined;
+        driver.token = undefined; // DEF-02 Fix: Never leak session token in response body
 
-        res.json({ 
+        return res.status(200).json({ 
             success: true, 
             message: "Driver logged in successfully",
-            token, 
+            token, // Sent in root for header extraction
             vendorType: driver.vendorType, 
-            data: driver 
+            data: {
+                _id: driver._id,
+                name: driver.name,
+                phone: driver.phone,
+                username: driver.username,
+                vendorType: driver.vendorType,
+                vehicleType: driver.vehicleType,
+                vehicleNumber: driver.vehicleNumber,
+                status: driver.status,
+                isOnline: driver.isOnline,
+                profilePic: driver.profilePic || null
+            }
         });
     } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 
@@ -327,26 +349,29 @@ const vendorResetDriverPassword = async (req, res) => {
     }
 };
 
-// 7. GET DRIVER PROFILE (Logged-in Driver details)
-// endpoint: GET /driver/profile
+// @desc    Get Logged-in Driver Profile (Sanitized against credentials and session tokens)
+// @route   GET /provider/driver/profile
+// @access  Private (Driver)
 const getDriverProfile = async (req, res) => {
     try {
-        // req.user.id JWT token protect('driver') middleware se decode hokar aata hai
-        const driver = await Driver.findById(req.user.id).populate({
-            path: 'vendorId',
-            select: 'name email phone profileImage' // Jo details dynamic vendor model se read karni hain unhe select karein
-        });
+        const driver = await Driver.findById(req.user.id)
+            .select('-password -token') // DEF-02 Fix: Strict credential exclusion
+            .populate({
+                path: 'vendorId',
+                select: 'name email phone profileImage address city'
+            })
+            .lean();
 
         if (!driver) {
             return res.status(404).json({ success: false, message: "Driver profile not found" });
         }
 
-        res.json({ 
+        return res.status(200).json({ 
             success: true, 
             data: driver 
         });
     } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 

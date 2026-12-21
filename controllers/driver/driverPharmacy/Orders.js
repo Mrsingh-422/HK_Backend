@@ -429,25 +429,38 @@ const returnOrder = async (req, res) => {
     }
 };
 
-// Dynamic Support/Contact Admin Config from Database (Figma Screen 10)
+// @desc    Get Official Health Kangaroo Admin Support Contacts
+// @route   GET /driver/pharmacy/contact-admin
+// @access  Private (Driver)
 const getAdminContact = async (req, res) => {
     try {
         const emergencyContact = await EmergencyContact.findOne().sort({ createdAt: -1 }).lean();
         const footerConfig = await Footer.findOne().lean();
 
-        const supportPhone = emergencyContact?.contactOne || footerConfig?.phones?.[0] || "+91 9876543210";
-        const supportEmail = emergencyContact?.email || footerConfig?.emails?.[0] || "help@healthkangaroo.com";
+        // Standardize phone format to E.164 (+91XXXXXXXXXX)
+        const formatPhone = (rawPhone, fallback) => {
+            if (!rawPhone) return fallback;
+            const digits = String(rawPhone).replace(/\D/g, "");
+            return digits.length === 10 ? `+91${digits}` : (digits.length > 10 ? `+${digits}` : fallback);
+        };
 
-        res.json({
+        const supportPhone = formatPhone(emergencyContact?.contactOne || footerConfig?.phones?.[0], "+919876543210");
+        const secondaryRaw = emergencyContact?.contactTwo || footerConfig?.phones?.[1];
+        const contactTwo = secondaryRaw && String(secondaryRaw).replace(/\D/g, "").length >= 10 
+            ? formatPhone(secondaryRaw, "+919876543211") 
+            : "+919876543211";
+        const supportEmail = emergencyContact?.email || footerConfig?.emails?.[0] || "support@healthkangaroo.com";
+
+        return res.status(200).json({
             success: true,
             data: {
                 phone: supportPhone,
-                contactTwo: emergencyContact?.contactTwo || footerConfig?.phones?.[1] || null,
+                contactTwo: contactTwo,
                 email: supportEmail
             }
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -543,27 +556,33 @@ const getDriverHistory = async (req, res) => {
     }
 };
 
-// B. Get Terms & Conditions Document
+// @desc    Get Official Pharmacy Delivery Terms & Conditions
+// @route   GET /driver/pharmacy/terms
+// @access  Private (Driver)
 const getTermsAndConditions = async (req, res) => {
     try {
-        const termsText = `
-            The Detroit Medical Center
-            STANDARD TERMS AND CONDITIONS
+        const termsText = 
+`Health Kangaroo Pharmacy Delivery Partner Terms & Conditions
 
-            1. Incorporation Into Agreements: These DMC Standard Terms and Conditions are incorporated into any arrangement entered into between the recipient of these Standard Terms and the Vendor...
-            
-            2. New Participants: Any new participants joining the DMC after initiation of this contract shall automatically be accorded the rights of this contract...
+1. Delivery Partner Responsibilities:
+The delivery partner agrees to transport pharmaceutical products safely in climate-suitable bags and ensure tamper-proof seals remain intact until customer handover.
 
-            3. Vendor Selection: The DMC reserves the right to reject any and all proposals and to waive any or all formalities in connection with bidding and selection of a Vendor...
-        `;
-        
-        res.json({
+2. Doorstep Verification & Delivery Protocol:
+Delivery verification requires entering the customer's 6-digit confirmation code and taking a clear photo of the delivered package. Under no circumstances should medications be left unattended without verification.
+
+3. Cash On Delivery (COD) Compliance:
+All cash collected for COD medicine deliveries must be deposited with the affiliated pharmacy partner or settled through authorized platform reconciliation within 24 hours.
+
+4. Cold-Chain & Temperature-Sensitive Medicines:
+Insulin, biologicals, and cold-chain items must be delivered using cold packs without delay. In case of route deviation or packaging damage, notify the pharmacy dispatcher immediately.`;
+
+        return res.status(200).json({
             success: true,
             title: "Terms & Conditions",
             content: termsText
         });
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 

@@ -7,7 +7,9 @@ const {
     getDriverNotifications, 
     markNotificationAsRead,
     updateDriverFcmToken,
-    logoutDriver
+    logoutDriver,
+    changeDriverPasswordCommon
+    
 } = require('../../../controllers/driver/common/DriverCommon');
 
 // Base: /driver/common
@@ -16,5 +18,7 @@ router.patch('/fcm-token', protect('driver'), updateDriverFcmToken);
 router.post('/logout', protect('driver'), logoutDriver);
 router.get('/notifications', protect('driver'), getDriverNotifications);
 router.patch('/notifications/read/:id', protect('driver'), markNotificationAsRead);
+router.patch('/change-password', protect('driver'), changeDriverPasswordCommon); // API-02 self-service
+
 
 module.exports = router;
