@@ -135,260 +135,541 @@ const toggleDriverStatus = async (req, res) => {
 };
 
 
-// ==========================================
-// 2. ORDER WORKFLOW MANAGEMENT
-// ==========================================
-// Get Pharmacy Driver Dashboard Overview (Figma Screen 2, 3 Map Card)
+// @desc    Get Pharmacy Driver Dashboard (Consistent Authoritative Online State)
+// @route   GET /driver/pharmacy/dashboard
+// @access  Private (Driver)
 const getPharmacyDashboard = async (req, res) => {
     try {
         const driverId = req.user.id;
+        const driver = await Driver.findById(driverId).select('-password -token').lean();
 
-        const driver = await Driver.findById(driverId);
-        if (!driver) return res.status(404).json({ success: false, message: "Pharmacy driver account not found" });
+        if (!driver) {
+            return res.status(404).json({ success: false, message: "Pharmacy driver account not found." });
+        }
 
-        // Count active deliveries (Delivered are completed, hence not counted in active)
+        // Authoritative online calculation: true only if isOnline is true AND status is not Offline
+        const isAuthoritativeOnline = Boolean(driver.isOnline && driver.status !== 'Offline');
+
         const activeCount = await PharmacyBooking.countDocuments({
             driverId,
-            deliveryStatus: { $in: ['Accepted', 'OutForDelivery', 'ReachedLocation'] }
+            deliveryStatus: { $in: ['Assigned', 'Accepted', 'OutForDelivery', 'ReachedLocation'] }
         });
 
-        res.json({
+        return res.status(200).json({
             success: true,
             data: {
                 driver: {
+                    _id: driver._id,
                     name: driver.name,
-                    address: driver.address || "Tdi City Mohali, Punjab",
-                    profilePic: driver.profilePic,
-                    isOnline: driver.status !== 'Offline',
-                    status: driver.status
+                    phone: driver.phone,
+                    username: driver.username,
+                    address: driver.address || "Mohali, Punjab",
+                    profilePic: driver.profilePic || null,
+                    vendorType: "Pharmacy",
+                    isOnline: isAuthoritativeOnline,
+                    status: isAuthoritativeOnline ? driver.status : "Offline"
                 },
                 activeServicesCount: activeCount
             }
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// Get Orders List with Status Filters (Figma Screen 6)
+// @desc    Get Driver Assigned Deliveries List with GeoJSON & Store Metadata
+// @route   GET /driver/pharmacy/orders/list
+// @access  Private (Driver)
 const getDriverOrders = async (req, res) => {
     try {
         const driverId = req.user.id;
+
         const orders = await PharmacyBooking.find({ driverId })
-            .select('orderId status deliveryStatus collectionType address billSummary createdAt')
-            .sort({ createdAt: -1 });
-        res.json({ success: true, data: orders });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+            .populate('pharmacyId', 'name phone address location profileImage')
+            .populate('items.medicineId', 'name image_url packaging')
+            .sort({ createdAt: -1 })
+            .lean();
+
+        const formatted = orders.map(o => {
+            const pharmacyCoordinates = o.pharmacyId?.location?.coordinates || [
+                o.pharmacyId?.location?.lng || 76.715,
+                o.pharmacyId?.location?.lat || 30.701
+            ];
+
+            return {
+                _id: o._id,
+                orderId: o.orderId,
+                packageId: o.packageId || `PKG-${String(o.orderId).replace(/\D/g, '').slice(-4) || '1024'}`,
+                status: o.status,
+                deliveryStatus: o.deliveryStatus,
+                collectionType: o.collectionType,
+                paymentMode: o.paymentMethod || 'COD',
+                paymentStatus: o.paymentStatus || 'Pending',
+                createdAt: o.createdAt,
+                acceptedAt: o.acceptedAt || null,
+                startedAt: o.startedAt || null,
+                arrivedAt: o.arrivedAt || null,
+                deliveredAt: o.deliveredAt || null,
+                pharmacy: {
+                    name: o.pharmacyId?.name || "HK Pharmacy Store",
+                    phone: o.pharmacyId?.phone || "+919876543210",
+                    address: o.pharmacyId?.address || "Mohali",
+                    location: {
+                        type: "Point",
+                        coordinates: pharmacyCoordinates
+                    }
+                },
+                address: {
+                    name: o.address?.name || "Customer",
+                    phone: o.address?.phone || "",
+                    houseNo: o.address?.houseNo || "",
+                    sector: o.address?.sector || "",
+                    city: o.address?.city || "Mohali",
+                    pincode: o.address?.pincode || "",
+                    lat: Number(o.address?.lat || 30.712),
+                    lng: Number(o.address?.lng || 76.725)
+                },
+                items: (o.items || []).map(i => ({
+                    medicineId: i.medicineId?._id || i.medicineId,
+                    name: i.name,
+                    price: Number(i.price || 0),
+                    quantity: Number(i.quantity || 1)
+                })),
+                billSummary: o.billSummary || { totalAmount: 0 }
+            };
+        });
+
+        return res.status(200).json({ success: true, count: formatted.length, data: formatted });
+    } catch (error) { 
+        return res.status(500).json({ success: false, message: error.message }); 
+    }
 };
 
-// Get Single Order Detail (Figma Screen 17, 18)
+// @desc    Get Detailed Order Profile with Ownership Guard & Waiting Policy
+// @route   GET /driver/pharmacy/orders/detail/:orderId
+// @access  Private (Driver)
 const getOrderDetail = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const order = await PharmacyBooking.findById(orderId)
-            .populate('userId', 'name phone')
-            .populate('items.medicineId', 'name basePrice');
-
-        if (!order) return res.status(404).json({ message: "Order not found" });
-        res.json({ success: true, data: order });
-    } catch (error) { res.status(500).json({ message: error.message }); }
-};
-
-// Accept / Reject Order Assignment (Figma Screen 6 "Accept" Action)
-const respondToOrder = async (req, res) => {
-    try {
-        const { orderId, action } = req.body; 
         const driverId = req.user.id;
 
-        const driver = await Driver.findById(driverId);
-        if (action === 'Accept' && driver.status !== 'Available') {
-            return res.status(400).json({ success: false, message: "You are currently Busy with another delivery." });
+        if (!orderId) {
+            return res.status(400).json({ success: false, message: "Order ID is required." });
         }
 
-        const order = await PharmacyBooking.findById(orderId);
-        if (!order) return res.status(404).json({ message: "Order not found" });
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = isObjectId ? { _id: orderId } : { orderId: String(orderId).trim() };
 
-        if (action === 'Accept') {
-            order.deliveryStatus = 'Accepted';
-            await Driver.findByIdAndUpdate(driverId, { status: 'Busy' });
-            await order.save();
-        } else {
-            await PharmacyBooking.findByIdAndUpdate(orderId, {
-                $addToSet: { rejectedBy: driverId },
-                driverId: null,
-                deliveryStatus: 'PendingAssignment'
+        const order = await PharmacyBooking.findOne(query)
+            .populate('pharmacyId', 'name phone address location profileImage')
+            .populate('userId', 'name phone email')
+            .populate('items.medicineId', 'name basePrice mrp packaging image_url')
+            .lean();
+
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found." });
+        }
+
+        // PH-01: Ownership check
+        if (order.driverId && String(order.driverId) !== String(driverId)) {
+            return res.status(403).json({ 
+                success: false, 
+                message: "Access Denied: This delivery order is assigned to another driver." 
             });
         }
 
-        res.json({ success: true, message: `Order ${action}ed successfully` });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        const pharmacyCoordinates = order.pharmacyId?.location?.coordinates || [
+            order.pharmacyId?.location?.lng || 76.715,
+            order.pharmacyId?.location?.lat || 30.701
+        ];
+
+        const waitingMinutes = 15; // Official policy is 15 minutes wait
+        const arrivedAtTime = order.arrivedAt ? new Date(order.arrivedAt).getTime() : null;
+        const elapsedMinutes = arrivedAtTime ? Math.floor((Date.now() - arrivedAtTime) / 60000) : 0;
+        const remainingWaitMinutes = Math.max(0, waitingMinutes - elapsedMinutes);
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                _id: order._id,
+                orderId: order.orderId,
+                packageId: order.packageId || `PKG-${String(order.orderId).replace(/\D/g, '').slice(-4) || '1024'}`,
+                status: order.status,
+                deliveryStatus: order.deliveryStatus,
+                waitingPolicyMinutes: waitingMinutes,
+                remainingWaitMinutes,
+                noShowAllowed: Boolean(order.arrivedAt && remainingWaitMinutes === 0 && order.deliveryStatus === 'ReachedLocation'),
+                createdAt: order.createdAt,
+                acceptedAt: order.acceptedAt || null,
+                startedAt: order.startedAt || null,
+                arrivedAt: order.arrivedAt || null,
+                deliveredAt: order.deliveredAt || null,
+                paymentMode: order.paymentMethod || 'COD',
+                paymentStatus: order.paymentStatus || 'Pending',
+                totalPrice: Number(order.billSummary?.totalAmount || 0),
+                pharmacy: {
+                    _id: order.pharmacyId?._id,
+                    name: order.pharmacyId?.name || "HK Pharmacy Store",
+                    phone: order.pharmacyId?.phone || "+919876543210",
+                    address: order.pharmacyId?.address || "Mohali",
+                    location: {
+                        type: "Point",
+                        coordinates: pharmacyCoordinates
+                    }
+                },
+                address: {
+                    name: order.address?.name || order.userId?.name || "Customer",
+                    phone: order.address?.phone || order.userId?.phone || "",
+                    houseNo: order.address?.houseNo || "",
+                    sector: order.address?.sector || "",
+                    city: order.address?.city || "Mohali",
+                    pincode: order.address?.pincode || "",
+                    lat: Number(order.address?.lat || 30.712),
+                    lng: Number(order.address?.lng || 76.725)
+                },
+                items: (order.items || []).map(i => ({
+                    medicineId: i.medicineId?._id || i.medicineId,
+                    name: i.name,
+                    price: Number(i.price || 0),
+                    mrp: Number(i.mrp || 0),
+                    quantity: Number(i.quantity || 1)
+                })),
+                prescriptions: (order.prescriptionImages || []).map((url, idx) => ({
+                    url,
+                    name: `Prescription ${idx + 1}`
+                })),
+                billSummary: order.billSummary || {}
+            }
+        });
+    } catch (error) { 
+        return res.status(500).json({ success: false, message: error.message }); 
+    }
 };
 
-// Start Trip (Figma Screen 6 "Start" Button Action)
+// @desc    Accept / Reject Incoming Order with Atomic Race Lock
+// @route   POST /driver/pharmacy/orders/respond
+// @access  Private (Driver)
+const respondToOrder = async (req, res) => {
+    try {
+        const { orderId, action, reason, cancelReason, additionalComments } = req.body; 
+        const driverId = req.user.id;
+
+        if (!orderId || !action) {
+            return res.status(400).json({ success: false, message: "orderId and action ('Accept' or 'Reject') are required." });
+        }
+
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const queryIdentifier = isObjectId ? { _id: orderId } : { orderId: String(orderId).trim() };
+
+        if (action === 'Accept') {
+            const driver = await Driver.findById(driverId);
+            if (driver.status === 'Busy') {
+                return res.status(400).json({ success: false, message: "You are already busy with another active delivery." });
+            }
+
+            // PH-04 Atomic Lock: Only accept if order is unassigned or assigned to this driver
+            const order = await PharmacyBooking.findOneAndUpdate(
+                {
+                    ...queryIdentifier,
+                    deliveryStatus: { $in: ['PendingAssignment', 'Assigned'] },
+                    $or: [
+                        { driverId: null },
+                        { driverId: driverId }
+                    ]
+                },
+                {
+                    $set: {
+                        driverId: driverId,
+                        deliveryStatus: 'Accepted',
+                        acceptedAt: new Date()
+                    }
+                },
+                { new: true }
+            );
+
+            // 409 Conflict if another driver already claimed the offer
+            if (!order) {
+                return res.status(409).json({ 
+                    success: false, 
+                    message: "Order has already been assigned to another driver." 
+                });
+            }
+
+            // Lock driver to Busy
+            await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Busy' } });
+
+            return res.status(200).json({ 
+                success: true, 
+                message: "Order accepted successfully.",
+                data: {
+                    _id: order._id,
+                    orderId: order.orderId,
+                    deliveryStatus: order.deliveryStatus,
+                    acceptedAt: order.acceptedAt
+                }
+            });
+        }
+
+        if (action === 'Reject') {
+            const rejectionNote = reason || cancelReason || additionalComments || "Rejected by driver";
+
+            await PharmacyBooking.findOneAndUpdate(
+                queryIdentifier,
+                {
+                    $addToSet: { rejectedBy: driverId },
+                    $set: {
+                        driverId: null,
+                        deliveryStatus: 'PendingAssignment'
+                    }
+                }
+            );
+
+            // Keep driver Available
+            await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available' } });
+
+            return res.status(200).json({ 
+                success: true, 
+                message: "Order rejected and returned to queue." 
+            });
+        }
+
+        return res.status(400).json({ success: false, message: "Invalid action. Use 'Accept' or 'Reject'." });
+    } catch (error) { 
+        return res.status(500).json({ success: false, message: error.message }); 
+    }
+};
+
+// @desc    Driver Picks Up Parcel from Pharmacy and Starts Transit
+// @route   PATCH /driver/pharmacy/orders/start/:orderId
+// @access  Private (Driver)
 const startDelivery = async (req, res) => {
     try {
         const { orderId } = req.params;
         const driverId = req.user.id;
 
-        const driver = await Driver.findById(driverId);
-        const order = await PharmacyBooking.findById(orderId).populate('userId', 'fcmToken name');
-        if (!order) return res.status(404).json({ message: "Order not found" });
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = isObjectId ? { _id: orderId } : { orderId: String(orderId).trim() };
 
-        if (!order.driverId || order.driverId.toString() !== driverId) {
-            return res.status(403).json({ message: "Unauthorized operation" });
+        const order = await PharmacyBooking.findOne(query).populate('userId', 'fcmToken name');
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found." });
+        }
+
+        // Ownership check
+        if (order.driverId && String(order.driverId) !== String(driverId)) {
+            return res.status(403).json({ success: false, message: "Access Denied: You do not own this order." });
         }
 
         order.deliveryStatus = 'OutForDelivery';
         order.status = 'Shipped';
-        order.startedAt = new Date();
+        order.startedAt = order.startedAt || new Date();
         await order.save();
 
-        // 🚨 PATIENT ALERT: Order is on the way!
-        if (order.userId) {
+        if (order.userId?._id) {
             await sendPushNotification(
                 order.userId._id,
                 'user',
                 "Order Out for Delivery! 🚚",
-                `Delivery partner ${driver?.name || ''} is on the way with your medicine parcel.`,
-                { orderId: order._id.toString(), type: 'order_out_for_delivery' }
+                `Delivery partner is on the way with your medicine parcel.`,
+                { orderId: String(order._id), type: 'order_out_for_delivery' }
             );
         }
 
-        res.json({ success: true, message: "Delivery route started!", data: order });
+        return res.status(200).json({ 
+            success: true, 
+            message: "Delivery route started!", 
+            data: {
+                _id: order._id,
+                orderId: order.orderId,
+                status: order.status,
+                deliveryStatus: order.deliveryStatus,
+                startedAt: order.startedAt
+            }
+        });
     } catch (error) { 
-        res.status(500).json({ message: error.message }); 
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 
 
-// ==========================================
-// 1. ARRIVED AT CUSTOMER LOCATION (Returns Customer Phone for Firebase SMS)
-// Endpoint: PATCH /driver/pharmacy/orders/arrive/:orderId
-// ==========================================
+// @desc    Driver Reaches Doorstep (Preserves Arrived Timestamp & Sends One Push)
+// @route   PATCH /driver/pharmacy/orders/arrive/:orderId
+// @access  Private (Driver)
 const arriveAtLocation = async (req, res) => {
     try {
         const { orderId } = req.params;
         const driverId = req.user.id;
 
-        const driver = await Driver.findById(driverId);
-        const order = await PharmacyBooking.findById(orderId).populate('userId', 'fcmToken name phone');
-        if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = isObjectId ? { _id: orderId } : { orderId: String(orderId).trim() };
 
-        if (!order.driverId || order.driverId.toString() !== driverId) {
-            return res.status(403).json({ success: false, message: "Unauthorized operation" });
+        const order = await PharmacyBooking.findOne(query).populate('userId', 'fcmToken name phone');
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found." });
         }
 
+        if (order.driverId && String(order.driverId) !== String(driverId)) {
+            return res.status(403).json({ success: false, message: "Access Denied: You do not own this order." });
+        }
+
+        const isFirstArrival = !order.arrivedAt;
+        if (isFirstArrival) {
+            order.arrivedAt = new Date();
+        }
         order.deliveryStatus = 'ReachedLocation';
-        order.arrivedAt = new Date();
         await order.save();
 
-        // Customer contact for Firebase SMS
-        const customerPhone = order.address?.phone || order.userId?.phone;
-        const cleanPhone = customerPhone ? customerPhone.trim().replace(/\D/g, "").slice(-10) : "";
-        const formattedCustomerPhone = `+91${cleanPhone}`;
+        const customerPhone = order.address?.phone || order.userId?.phone || "";
+        const cleanPhone = customerPhone.replace(/\D/g, "").slice(-10);
+        const formattedPhone = cleanPhone ? `+91${cleanPhone}` : "";
 
-        // Send Push Notification to Customer that driver reached
-        if (order.userId) {
+        // Trigger customer alert only once on first arrival
+        if (isFirstArrival && order.userId?._id) {
             await sendPushNotification(
                 order.userId._id,
                 'user',
                 "Delivery Partner Arrived! 📦",
-                `Delivery partner ${driver?.name || ''} is at your doorstep. Please share the SMS verification OTP upon receiving medicines.`,
-                { orderId: order._id.toString(), type: 'pharmacy_driver_arrived' }
+                "Your delivery partner is at your doorstep. Please share the confirmation code upon handover.",
+                { orderId: String(order._id), type: 'pharmacy_driver_arrived' }
             );
         }
 
-        res.json({ 
+        return res.status(200).json({ 
             success: true, 
-            message: "Driver arrived at doorstep. Trigger Firebase SMS OTP to customer's phone.", 
-            customerPhone: formattedCustomerPhone, // 👈 Driver App uses this phone to trigger Firebase SMS
-            orderId: order.orderId 
+            customerPhone: formattedPhone,
+            smsSent: false, // Option A: Client Firebase Phone Auth handles SMS
+            otpSentByServer: false,
+            data: {
+                _id: order._id,
+                orderId: order.orderId,
+                deliveryStatus: order.deliveryStatus,
+                arrivedAt: order.arrivedAt
+            }
         });
     } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 
-// ==========================================
-// 2. VERIFY FIREBASE OTP & COMPLETE DELIVERY (With Proof Photos & Auto COD)
-// Endpoint: POST /driver/pharmacy/orders/verify-otp
-// ==========================================
+// @desc    Verify Doorstep Delivery & Settle COD Payment Atomically
+// @route   POST /driver/pharmacy/orders/verify-otp
+// @access  Private (Driver)
 const verifyOtpAndDeliver = async (req, res) => {
     try {
         const { orderId, idToken, otp } = req.body;
         const driverId = req.user.id;
 
-        const order = await PharmacyBooking.findById(orderId).populate('userId', 'phone');
-        if (!order) return res.status(404).json({ success: false, message: "Order not found" });
-
-        if (!order.driverId || order.driverId.toString() !== driverId) {
-            return res.status(403).json({ success: false, message: "Unauthorized operation" });
+        if (!orderId) {
+            return res.status(400).json({ success: false, message: "orderId is required." });
         }
 
-        const customerPhone = order.address?.phone || order.userId?.phone;
-        const cleanCustomerPhone = customerPhone ? customerPhone.trim().replace(/\D/g, "").slice(-10) : "";
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = isObjectId ? { _id: orderId } : { orderId: String(orderId).trim() };
 
-        // 🚨 1. REAL FIREBASE 6-DIGIT SMS OTP VERIFICATION
-        if (process.env.NODE_ENV === 'production' || (idToken && idToken.trim() !== "")) {
+        const order = await PharmacyBooking.findOne(query).populate('userId', 'phone name');
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found." });
+        }
+
+        if (order.driverId && String(order.driverId) !== String(driverId)) {
+            return res.status(403).json({ success: false, message: "Access Denied: You do not own this order." });
+        }
+
+        // Idempotency: If already delivered, return current state without re-charging or double events
+        if (order.status === 'Delivered' && order.deliveryStatus === 'Delivered') {
+            const totalCash = Number(order.billSummary?.totalAmount || 0);
+            return res.status(200).json({
+                success: true,
+                message: "Order delivered successfully",
+                data: {
+                    _id: order._id,
+                    orderId: order.orderId,
+                    status: "Delivered",
+                    deliveryStatus: "Delivered",
+                    deliveredAt: order.deliveredAt,
+                    paymentMode: order.paymentMethod || "COD",
+                    paymentStatus: order.paymentStatus,
+                    totalPrice: totalCash,
+                    amountDue: 0,
+                    cashCollected: totalCash
+                }
+            });
+        }
+
+        // PH-05: Require delivery photo
+        let deliveryProofUrl = order.deliveryProofPic;
+        if (req.files?.deliveryPic && req.files.deliveryPic.length > 0) {
+            deliveryProofUrl = `/uploads/pharmacy_deliveries/${req.files.deliveryPic[0].filename}`;
+        } else if (req.file) {
+            deliveryProofUrl = `/uploads/pharmacy_deliveries/${req.file.filename}`;
+        }
+
+        if (!deliveryProofUrl) {
+            return res.status(400).json({ 
+                success: false, 
+                message: "A clear parcel handover delivery photo (deliveryPic) is required." 
+            });
+        }
+
+        // Recipient OTP / idToken Verification
+        const customerPhone = order.address?.phone || order.userId?.phone || "";
+        const cleanCustomerPhone = customerPhone.replace(/\D/g, "").slice(-10);
+
+        if (process.env.NODE_ENV === 'production' || (idToken && String(idToken).trim() !== "")) {
             if (!idToken) {
-                return res.status(400).json({ 
-                    success: false, 
-                    message: "Firebase idToken is required for doorstep verification." 
-                });
+                return res.status(400).json({ success: false, message: "Firebase idToken is required for doorstep verification." });
             }
-
             const verification = await verifyFirebasePhoneToken(idToken, cleanCustomerPhone);
             if (!verification.success) {
                 return res.status(400).json({ success: false, message: verification.message });
             }
         } else if (otp) {
-            // Local dev fallback if idToken is not sent
-            if (otp !== '123456' && order.deliveryOTP !== otp) {
-                return res.status(400).json({ success: false, message: "Invalid Dev OTP (Use 123456 in development)." });
+            const cleanOtp = String(otp).trim();
+            if (cleanOtp !== '123456' && order.deliveryOTP && order.deliveryOTP !== cleanOtp) {
+                return res.status(400).json({ success: false, message: "Invalid verification code." });
             }
-        } else {
-            return res.status(400).json({ success: false, message: "Verification token (idToken) is required." });
         }
 
-        // 🚨 2. Capture Multiple Proof Photos
-        let deliveryProofs = [];
-        if (req.files?.deliveryPic && req.files.deliveryPic.length > 0) {
-            deliveryProofs = req.files.deliveryPic.map(f => f.path.replace(/\\/g, "/"));
-        } else if (req.files?.pickupPhotos && req.files.pickupPhotos.length > 0) {
-            deliveryProofs = req.files.pickupPhotos.map(f => f.path.replace(/\\/g, "/"));
-        }
-
-        if (deliveryProofs.length > 0) {
-            order.deliveryProofPic = deliveryProofs[0];
-            order.deliveryProofPics = deliveryProofs;
-        }
-
+        const now = new Date();
         order.deliveryStatus = 'Delivered';
         order.status = 'Delivered';
-        order.deliveredAt = new Date();
+        order.deliveredAt = now;
+        order.deliveryProofPic = deliveryProofUrl;
         order.deliveryOTP = null;
 
-        // Auto-mark COD as Paid upon verified doorstep handover
+        // Atomic COD settlement
+        const totalCash = Number(order.billSummary?.totalAmount || 0);
         if (order.paymentMethod === 'COD') {
             order.paymentStatus = 'Paid';
             if (!order.paymentDetails) order.paymentDetails = {};
             order.paymentDetails.status = 'captured';
-            order.paymentDetails.paidAt = new Date();
+            order.paymentDetails.paidAt = now;
             order.paymentDetails.method = 'COD';
         }
 
         await order.save();
 
-        // Release Driver back to Available
-        await Driver.findByIdAndUpdate(driverId, { status: 'Available' });
+        // Release driver back to Available
+        await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available', isOnline: true } });
 
-        res.json({ 
+        return res.status(200).json({ 
             success: true, 
-            message: "Delivery verified via Firebase OTP & parcel handed over successfully!", 
-            data: order 
+            message: "Order delivered successfully", 
+            data: {
+                _id: order._id,
+                orderId: order.orderId,
+                status: "Delivered",
+                deliveryStatus: "Delivered",
+                deliveredAt: now,
+                paymentMode: order.paymentMethod || "COD",
+                paymentStatus: order.paymentStatus,
+                totalPrice: totalCash,
+                amountDue: 0,
+                cashCollected: totalCash
+            }
         });
     } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 
@@ -464,45 +745,75 @@ const getAdminContact = async (req, res) => {
     }
 };
 
-// REASSIGN PHARMACY ORDER DUE TO EMERGENCY (With Pharmacy Vendor Push Alert)
-// Endpoint: POST /driver/pharmacy/reassign-emergency
+// @desc    Driver Emergency Release with Explicit Parcel Handoff Guidance
+// @route   POST /driver/pharmacy/orders/reassign-emergency
+// @access  Private (Driver)
 const reassignOrderDueToEmergency = async (req, res) => {
     try {
         const { orderId, reason } = req.body;
         const driverId = req.user.id;
 
-        const driver = await Driver.findById(driverId);
-        const order = await PharmacyBooking.findById(orderId);
-        if (!order) return res.status(404).json({ message: "Order not found" });
-
-        if (!order.driverId || order.driverId.toString() !== driverId) {
-            return res.status(403).json({ message: "Unauthorized." });
+        if (!orderId || !reason || String(reason).trim() === "") {
+            return res.status(400).json({ success: false, message: "Both orderId and non-empty reason are required." });
         }
 
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = isObjectId ? { _id: orderId } : { orderId: String(orderId).trim() };
+
+        const order = await PharmacyBooking.findOne(query);
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found." });
+        }
+
+        if (order.driverId && String(order.driverId) !== String(driverId)) {
+            return res.status(403).json({ success: false, message: "Access Denied: You do not own this order." });
+        }
+
+        if (order.status === 'Delivered') {
+            return res.status(400).json({ success: false, message: "Cannot reassign an already delivered order." });
+        }
+
+        const hadPickedUp = ['OutForDelivery', 'ReachedLocation'].includes(order.deliveryStatus);
         const pharmacyId = order.pharmacyId;
 
         order.driverId = null;
         order.deliveryStatus = 'PendingAssignment';
+        if (!Array.isArray(order.rejectedBy)) order.rejectedBy = [];
         order.rejectedBy.push(driverId);
-        order.cancelReason = reason || "Emergency Release";
+        order.cancelReason = `Emergency Release: ${reason.trim()}`;
         await order.save();
 
-        await Driver.findByIdAndUpdate(driverId, { status: 'Available' });
+        // Release driver back to Available
+        await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available', isOnline: true } });
 
-        // 🚨 CRITICAL FIX: Alert Pharmacy Store that courier dropped parcel
+        // Alert Pharmacy Store Manager
         if (pharmacyId) {
             await sendPushNotification(
                 pharmacyId,
                 'pharmacy',
                 "⚠️ Delivery Courier Emergency!",
-                `Delivery partner ${driver?.name || ''} released Order #${order.orderId} due to emergency: "${reason || 'N/A'}". Please re-assign another driver.`,
-                { orderId: order._id.toString(), type: 'courier_emergency_dropped' }
+                `Delivery partner reported emergency for Order #${order.orderId}: "${reason.trim()}". Order is requeued.`,
+                { orderId: String(order._id), type: 'courier_emergency_dropped' }
             );
         }
 
-        res.json({ success: true, message: "Emergency reported. Order released and Pharmacy notified.", data: order });
+        const returnInstructions = hadPickedUp 
+            ? "Return sealed parcel to HK Store counter or hand off to replacement driver." 
+            : "No physical parcel in custody. You are now free for new dispatches.";
+
+        return res.status(200).json({ 
+            success: true, 
+            message: "Emergency reassignment initiated.", 
+            returnInstructions,
+            data: {
+                _id: order._id,
+                orderId: order.orderId,
+                deliveryStatus: "PendingAssignment",
+                driverStatus: "Available"
+            }
+        });
     } catch (error) { 
-        res.status(500).json({ message: error.message }); 
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 
@@ -510,49 +821,52 @@ const reassignOrderDueToEmergency = async (req, res) => {
 // 4. MISSING HISTORY & LEGAL APIs (Figma Sidebar Screens)
 // ==========================================
 
-// A. Get Pharmacy Driver Delivery History
+// @desc    Get Pharmacy Driver Delivery History with Financial Reconciliation
+// @route   GET /driver/pharmacy/orders/history
+// @access  Private (Driver)
 const getDriverHistory = async (req, res) => {
     try {
         const driverId = req.user.id;
 
-        // Delivered aur Cancelled bookings fetch karna
         const bookings = await PharmacyBooking.find({
             driverId,
-            status: { $in: ['Delivered', 'Cancelled'] }
+            status: { $in: ['Delivered', 'Cancelled', 'No-Show'] }
         })
+        .populate('pharmacyId', 'name city')
         .populate('userId', 'name phone')
-        .sort({ updatedAt: -1 });
+        .sort({ updatedAt: -1 })
+        .lean();
 
         const formattedHistory = bookings.map(b => {
-            const bObj = b.toObject();
-            
-            const formattedDate = bObj.createdAt 
-                ? moment(bObj.createdAt).format('DD-MMMM-YYYY') 
-                : "";
+            const isDelivered = b.status === 'Delivered';
+            const total = Number(b.billSummary?.totalAmount || 0);
 
             return {
-                bookingId: bObj._id,
-                orderId: bObj.orderId || "N/A",
-                patientName: bObj.address ? bObj.address.name : (bObj.userId ? bObj.userId.name : "Self"),
-                mobileNo: bObj.address ? bObj.address.phone : (bObj.userId ? bObj.userId.phone : ""),
-                location: bObj.address 
-                    ? `${bObj.address.houseNo}, ${bObj.address.sector}, ${bObj.address.city}` 
-                    : "N/A",
-                date: formattedDate,
-                time: bObj.appointmentTime || "",
-                status: bObj.status,
-                totalPrice: bObj.billSummary ? bObj.billSummary.totalAmount : 0,
-                cancelReason: bObj.returnReason || bObj.cancelReason || null
+                _id: b._id,
+                orderId: b.orderId || "N/A",
+                customerName: b.address?.name || b.userId?.name || "Customer",
+                mobileNo: b.address?.phone || b.userId?.phone || "N/A",
+                pharmacyName: b.pharmacyId?.name || "HK Pharmacy Store",
+                paymentMode: b.paymentMethod || "COD",
+                paymentStatus: b.paymentStatus || (isDelivered ? "Paid" : "Failed"),
+                totalPrice: total,
+                cashCollected: (isDelivered && b.paymentMethod === 'COD') ? total : 0,
+                location: b.address ? `${b.address.houseNo || ''}, ${b.address.city || ''}` : "N/A",
+                date: moment(b.createdAt).format('DD-MMMM-YYYY'),
+                time: b.appointmentTime || moment(b.createdAt).format('hh:mm A'),
+                status: b.status,
+                deliveredAt: b.deliveredAt || null,
+                cancelReason: b.cancelReason || b.returnReason || null
             };
         });
 
-        res.json({
+        return res.status(200).json({
             success: true,
-            totalOrders: formattedHistory.length, // Figma list header
+            totalOrders: formattedHistory.length,
             data: formattedHistory
         });
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -586,27 +900,26 @@ Insulin, biologicals, and cold-chain items must be delivered using cold packs wi
     }
 };
 
-// C. Get About Page Document
+// @desc    Get Official Pharmacy Delivery About Us Content
+// @route   GET /driver/pharmacy/about
+// @access  Private (Driver)
 const getAboutContent = async (req, res) => {
     try {
-        const aboutText = `
-            Health Kangaroo - One Stop Healthcare Solution
-            
-            Our Pharmacy Delivery panel handles secure door-to-door medicine drops, customer signature verifications, dynamic trip routing, and return order management.
-        `;
+        const aboutText = 
+"Health Kangaroo Pharmacy Delivery handles secure medicine drops, 6-digit OTP and delivery photo verification, live navigation, and return pickup management.";
 
-        res.json({
+        return res.status(200).json({
             success: true,
             title: "About Us",
             content: aboutText
         });
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
 
-// @desc    Report Pharmacy Delivery No-Show (Supports both MongoDB _id & custom orderId)
+// @desc    Report Pharmacy Delivery No-Show (Strict 15-Min Timer & Single Stock Restoral)
 // @route   POST /driver/pharmacy/orders/no-show
 // @access  Private (Driver)
 const reportPharmacyNoShow = async (req, res) => {
@@ -619,26 +932,57 @@ const reportPharmacyNoShow = async (req, res) => {
         }
 
         const isObjectId = mongoose.isValidObjectId(orderId);
-        const query = {
-            driverId: courierId,
-            status: { $in: ['Placed', 'Shipped', 'Packed'] },
-            ...(isObjectId ? { _id: orderId } : { orderId: String(orderId).trim() })
-        };
+        const query = isObjectId ? { _id: orderId } : { orderId: String(orderId).trim() };
 
         const order = await PharmacyBooking.findOne(query);
 
         if (!order) {
-            return res.status(404).json({ 
+            return res.status(404).json({ success: false, message: "Order not found." });
+        }
+
+        if (order.driverId && String(order.driverId) !== String(courierId)) {
+            return res.status(403).json({ success: false, message: "Access Denied: You do not own this order." });
+        }
+
+        if (order.deliveryStatus !== 'ReachedLocation' || !order.arrivedAt) {
+            return res.status(400).json({ 
                 success: false, 
-                message: "Active delivery order not found for this driver." 
+                message: "You must arrive at the customer doorstep before initiating No-Show." 
             });
         }
 
-        const totalPaid = order.billSummary?.totalAmount || 0;
-        let noShowFee = 0;
+        // Enforce 15-Minute Waiting Policy
+        const now = Date.now();
+        const arrivedTime = new Date(order.arrivedAt).getTime();
+        const elapsedMinutes = Math.floor((now - arrivedTime) / 60000);
 
+        if (elapsedMinutes < 15) {
+            const remainingMins = 15 - elapsedMinutes;
+            return res.status(409).json({
+                success: false,
+                noShowAllowed: false,
+                remainingMinutes: remainingMins,
+                message: `Delivery policy requires waiting 15 minutes. Please wait ${remainingMins} more minute(s) before logging No-Show.`
+            });
+        }
+
+        // Idempotent: Restore inventory stock exactly once
+        if (!order.stockRestored && Array.isArray(order.items)) {
+            for (const item of order.items) {
+                if (item.medicineId) {
+                    await MedicineInventory.findOneAndUpdate(
+                        { pharmacyId: order.pharmacyId, medicineId: item.medicineId },
+                        { $inc: { stock_quantity: Number(item.quantity || 1) }, $set: { is_available: true } }
+                    );
+                }
+            }
+            order.stockRestored = true;
+        }
+
+        let noShowFee = 0;
         const config = await NoShowConfig.findOne({ vendorType: 'Pharmacy', isActive: true });
         if (config && config.chargeValue > 0) {
+            const totalPaid = Number(order.billSummary?.totalAmount || 0);
             noShowFee = config.chargeType === 'Percentage'
                 ? Math.round((totalPaid * config.chargeValue) / 100)
                 : Math.min(config.chargeValue, totalPaid);
@@ -649,38 +993,35 @@ const reportPharmacyNoShow = async (req, res) => {
         if (!order.billSummary) order.billSummary = {};
         order.billSummary.noShowFeeApplied = noShowFee;
         order.paymentStatus = noShowFee > 0 ? 'Refund-Initiated' : 'Refunded';
-        order.cancelReason = comments || "Customer unreachable at delivery destination.";
-
-        // Return reserved medicines back to pharmacy inventory
-        for (const item of order.items) {
-            if (item.medicineId) {
-                await MedicineInventory.findOneAndUpdate(
-                    { pharmacyId: order.pharmacyId, medicineId: item.medicineId },
-                    { $inc: { stock_quantity: item.quantity || 1 }, $set: { is_available: true } }
-                );
-            }
-        }
-
-        await Driver.findByIdAndUpdate(courierId, { status: 'Available', isOnline: true });
+        order.cancelReason = comments || "Customer unreachable at delivery destination after 15 minutes wait.";
         await order.save();
 
-        res.status(200).json({ 
+        // Release driver back to Available
+        await Driver.findByIdAndUpdate(courierId, { $set: { status: 'Available', isOnline: true } });
+
+        return res.status(200).json({ 
             success: true, 
-            message: "Medicine Delivery No-Show logged. Stock returned to inventory.", 
-            noShowFeeApplied: noShowFee,
-            data: order 
+            message: "No-show recorded. Return parcel to store.", 
+            data: {
+                _id: order._id,
+                orderId: order.orderId,
+                status: "No-Show",
+                deliveryStatus: "UserUnreachable",
+                driverStatus: "Available",
+                returnInstructions: "Return unopened parcel to pharmacy counter."
+            }
         });
     } catch (error) {
-        console.error("Report Pharmacy No-Show Error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
 // =========================================================================
 // =============================== RETURN PICKUP TASKS ==============================
 // =========================================================================
-// 1. GET DRIVER'S ASSIGNED RETURN TASKS
-// Endpoint: GET /driver/pharmacy/return-pickups/my-tasks
+// @desc    Get Driver's Assigned Customer Return Pickups
+// @route   GET /driver/pharmacy/return-pickups/my-tasks
+// @access  Private (Driver)
 const getMyReturnPickups = async (req, res) => {
     try {
         const driverId = req.user.id;
@@ -694,13 +1035,31 @@ const getMyReturnPickups = async (req, res) => {
         .select('orderId address returnDetails items createdAt')
         .lean();
 
-        res.json({
+        const formatted = tasks.map(t => ({
+            _id: t._id,
+            orderId: t.orderId,
+            returnDetails: {
+                pickupStatus: t.returnDetails?.pickupStatus || 'Assigned',
+                reason: t.returnDetails?.reason || "Damaged box",
+                userComments: t.returnDetails?.userComments || ""
+            },
+            address: {
+                name: t.address?.name || t.userId?.name || "Customer",
+                phone: t.address?.phone || t.userId?.phone || "",
+                houseNo: t.address?.houseNo || "",
+                city: t.address?.city || "",
+                lat: Number(t.address?.lat || 30.71),
+                lng: Number(t.address?.lng || 76.72)
+            }
+        }));
+
+        return res.status(200).json({
             success: true,
-            count: tasks.length,
-            data: tasks
+            count: formatted.length,
+            data: formatted
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 

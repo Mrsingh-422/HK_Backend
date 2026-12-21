@@ -23,7 +23,6 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
 
         const cleanTargetId = targetId?._id ? targetId._id : targetId;
 
-        // 1. Save in MongoDB UserNotification inbox if recipient is user
         if (targetType === 'user') {
             try {
                 await UserNotification.create({
@@ -35,11 +34,10 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
                     data: data || {}
                 });
             } catch (dbErr) {
-                console.error("Error saving UserNotification to MongoDB:", dbErr.message);
+                console.error("Error saving UserNotification:", dbErr.message);
             }
         }
 
-        // 2. Save in MongoDB DriverNotification inbox if recipient is driver
         if (targetType === 'driver') {
             try {
                 await DriverNotification.create({
@@ -49,41 +47,22 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
                     type: data.type || 'New Task Assigned'
                 });
             } catch (dbDriverErr) {
-                console.error("Error saving DriverNotification to MongoDB:", dbDriverErr.message);
+                console.error("Error saving DriverNotification:", dbDriverErr.message);
             }
         }
 
         let recipient;
         switch (targetType) {
-            case 'user':
-                recipient = await User.findById(cleanTargetId).select('fcmToken');
-                break;
-            case 'admin':
-                recipient = await Admin.findById(cleanTargetId).select('fcmToken');
-                break;
-            case 'doctor':
-                recipient = await Doctor.findById(cleanTargetId).select('fcmToken');
-                break;
-            case 'hospital':
-                recipient = await Hospital.findById(cleanTargetId).select('fcmToken');
-                break;
-            case 'lab':
-                recipient = await Lab.findById(cleanTargetId).select('fcmToken');
-                break;
-            case 'nurse':
-                recipient = await Nurse.findById(cleanTargetId).select('fcmToken');
-                break;
-            case 'pharmacy':
-                recipient = await Pharmacy.findById(cleanTargetId).select('fcmToken');
-                break;
-            case 'driver':
-                recipient = await Driver.findById(cleanTargetId).select('fcmToken vendorType');
-                break;
-            case 'ambulance':
-                recipient = await Ambulance.findById(cleanTargetId).select('fcmToken');
-                break;
-            default:
-                return;
+            case 'user': recipient = await User.findById(cleanTargetId).select('fcmToken'); break;
+            case 'admin': recipient = await Admin.findById(cleanTargetId).select('fcmToken'); break;
+            case 'doctor': recipient = await Doctor.findById(cleanTargetId).select('fcmToken'); break;
+            case 'hospital': recipient = await Hospital.findById(cleanTargetId).select('fcmToken'); break;
+            case 'lab': recipient = await Lab.findById(cleanTargetId).select('fcmToken'); break;
+            case 'nurse': recipient = await Nurse.findById(cleanTargetId).select('fcmToken'); break;
+            case 'pharmacy': recipient = await Pharmacy.findById(cleanTargetId).select('fcmToken'); break;
+            case 'driver': recipient = await Driver.findById(cleanTargetId).select('fcmToken vendorType'); break;
+            case 'ambulance': recipient = await Ambulance.findById(cleanTargetId).select('fcmToken'); break;
+            default: return;
         }
 
         const deviceToken = recipient ? recipient.fcmToken : null;
@@ -96,13 +75,18 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
                 }
             }
 
-            // Android Channel & Sound Configuration based on actor role
             let channelId = "high_importance_channel";
             let soundName = "default";
 
-            if (targetType === 'driver' && recipient?.vendorType === 'Nurse') {
-                channelId = "nurse_incoming_visits_v1";
-                soundName = "pharmacy_order_alert";
+            // PH-10 & Nurse channel routing
+            if (targetType === 'driver') {
+                if (recipient?.vendorType === 'Pharmacy') {
+                    channelId = "pharmacy_incoming_orders_v1";
+                    soundName = "pharmacy_order_alert";
+                } else if (recipient?.vendorType === 'Nurse') {
+                    channelId = "nurse_incoming_visits_v1";
+                    soundName = "pharmacy_order_alert";
+                }
             }
 
             const message = {
@@ -112,7 +96,7 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
                 },
                 data: {
                     ...stringifiedData,
-                    eventId: `EVT-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+                    eventId: `evt_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
                     click_action: "FLUTTER_NOTIFICATION_CLICK"
                 },
                 android: {
@@ -132,16 +116,12 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             };
 
             await getMessaging().send(message);
-            console.log(`[FCM Push Success]: Sent to ${targetType} [${cleanTargetId}] on Channel: ${channelId}`);
+            console.log(`[FCM v1]: Dispatched to ${targetType} [${cleanTargetId}] on Channel: ${channelId}`);
         }
     } catch (error) {
-        // Clean up invalid or unregistered tokens automatically
         if (error.code === 'messaging/registration-token-not-registered' || error.code === 'messaging/invalid-registration-token') {
-            console.warn(`[FCM Token Invalidation]: Cleaning up invalid token for ${targetType} [${targetId}]`);
             if (targetType === 'driver') {
                 await Driver.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
-            } else if (targetType === 'user') {
-                await User.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
             }
         } else {
             console.error("FCM Push Error:", error.message);
