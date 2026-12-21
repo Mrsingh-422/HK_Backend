@@ -16,28 +16,60 @@ const EmergencyContact = require('../../../models/EmergencyContact');
 const { sendEmailOTP } = require('../../../utils/emailService');
 
 
-// Helper: Format and enrich booking object for Flutter
+// Helper: Authoritative booking formatter with online payment reconciliation & DEF-06 restored fields
 const formatBookingForNurseApp = (b) => {
-    const rawMethod = String(b.paymentMethod || '').trim().toUpperCase();
-    const isCod = rawMethod === 'COD' || rawMethod.includes('CASH');
-    const isPaid = b.paymentStatus === 'Paid' || b.paymentStatus === 'Done';
-    const isHospital = b.assessmentLocation === 'At Hospital';
+    // 1. Authoritative Online Payment Gateway Reconciliation (DEF-07)
+    const isPaymentCaptured = b.paymentDetails && (
+        b.paymentDetails.status === 'captured' || 
+        b.paymentDetails.status === 'Paid'
+    );
 
+    const rawMethod = String(b.paymentMethod || '').trim().toUpperCase();
+    const isActuallyCod = !isPaymentCaptured && (rawMethod === 'COD' || rawMethod.includes('CASH'));
+    const isPaid = isPaymentCaptured || b.paymentStatus === 'Paid' || b.paymentStatus === 'Done';
+
+    // 2. Pricing & Reconciliation
     const baseAmount = Number(b.totalPrice || b.priceBreakdown?.totalPrice || 0);
     const extraConsumables = Number(b.totalConsumableCharges || 0);
     const extraService = Number(b.extraServicePayment || 0);
     const updatedTotalPrice = baseAmount + extraConsumables + extraService;
-    const outstandingAmount = isPaid ? (extraConsumables + extraService) : updatedTotalPrice;
 
-    // Determine location object
+    // If prepaid online, only collect extras on doorstep; if COD, collect full updated amount
+    let collectCashAmount = 0;
+    let outstandingAmountDue = 0;
+
+    if (isPaid && !isActuallyCod) {
+        collectCashAmount = extraConsumables + extraService;
+        outstandingAmountDue = extraConsumables + extraService;
+    } else if (isActuallyCod) {
+        collectCashAmount = updatedTotalPrice;
+        outstandingAmountDue = updatedTotalPrice;
+    }
+
+    // 3. Location & Coordinates (GeoJSON [longitude, latitude])
+    const isHospital = b.assessmentLocation === 'At Hospital';
     let destinationCoordinates = [76.7179, 30.7046];
+
     if (isHospital && b.hospitalDetails?.location?.coordinates) {
         destinationCoordinates = b.hospitalDetails.location.coordinates;
     } else if (b.address?.location?.coordinates) {
         destinationCoordinates = b.address.location.coordinates;
     }
 
-    // 15-Minute No-Show Waiting Window
+    const resolvedHospitalName = b.hospitalDetails?.hospitalName || "Partner Hospital";
+
+    // 4. Formatted Schedule Dates (DEF-06)
+    let formattedScheduleDate = "Today";
+    let formattedScheduleTime = "10:00 AM";
+
+    if (b.schedule?.startDate) {
+        formattedScheduleDate = moment(b.schedule.startDate).format("DD MMM YYYY");
+    }
+    if (b.schedule?.startTime) {
+        formattedScheduleTime = b.schedule.startTime;
+    }
+
+    // 5. 15-Minute No-Show Waiting Window
     const arrivedAtTime = b.arrivedAt ? new Date(b.arrivedAt) : null;
     const noShowEligibleAt = b.noShowEligibleAt ? new Date(b.noShowEligibleAt) : (arrivedAtTime ? new Date(arrivedAtTime.getTime() + 15 * 60 * 1000) : null);
     const noShowAllowed = Boolean(arrivedAtTime && new Date() >= noShowEligibleAt && b.status === 'Arrived');
@@ -45,9 +77,13 @@ const formatBookingForNurseApp = (b) => {
     return {
         _id: b._id,
         bookingId: b.bookingId,
+        orderId: b.bookingId, // Alias for client compatibility
+        assignedStaffId: b.assignedStaffId || null,
         status: b.status,
         driverAccepted: b.driverAccepted ?? false,
         acceptedAt: b.acceptedAt ?? null,
+        assignedAt: b.createdAt ?? null,
+        expiresAt: b.schedule?.startDate ? new Date(new Date(b.schedule.startDate).getTime() + 30 * 60 * 1000) : null,
         journeyStartedAt: b.journeyStartedAt ?? null,
         arrivedAt: b.arrivedAt ?? null,
         noShowEligibleAt,
@@ -59,13 +95,24 @@ const formatBookingForNurseApp = (b) => {
         createdAt: b.createdAt,
         updatedAt: b.updatedAt,
 
+        // Restored DEF-06 Schedule Fields
+        schedule: {
+            startDate: b.schedule?.startDate || b.createdAt,
+            startTime: b.schedule?.startTime || "10:00 AM",
+            endTime: b.schedule?.endTime || "12:00 PM",
+            duration: b.schedule?.duration || "One day One Time"
+        },
+        formattedScheduleDate,
+        formattedScheduleTime,
+
+        // Assessment Location & Both Hospital Name Aliases
         assessmentLocation: b.assessmentLocation || 'At Home',
-        destinationCoordinates, // GeoJSON [longitude, latitude]
+        destinationCoordinates,
         destinationAddress: isHospital ? {
-            hospitalName: b.hospitalDetails?.hospitalName || "Hospital",
-            wardName: b.hospitalDetails?.wardName || "General",
-            bedNumber: b.hospitalDetails?.bedNumber || "Unassigned",
+            hospitalName: resolvedHospitalName,
             floorNumber: b.hospitalDetails?.floorNumber || "1st Floor",
+            wardName: b.hospitalDetails?.wardName || "General",
+            bedNumber: b.hospitalDetails?.bedNumber || "12",
             coordinates: destinationCoordinates
         } : {
             name: b.address?.name || "Patient",
@@ -77,27 +124,45 @@ const formatBookingForNurseApp = (b) => {
             addressType: b.address?.addressType || "Home",
             coordinates: destinationCoordinates
         },
+        hospitalDetails: isHospital ? {
+            hospitalName: resolvedHospitalName,
+            floorNumber: b.hospitalDetails?.floorNumber || "1st Floor",
+            wardName: b.hospitalDetails?.wardName || "General",
+            bedNumber: b.hospitalDetails?.bedNumber || "12",
+            location: { type: "Point", coordinates: destinationCoordinates }
+        } : null,
 
+        // Patients & Health Details
         patients: b.patients || [],
         healthDetails: b.healthDetails || {},
-        serviceDetails: b.serviceDetails || {},
+        serviceDetails: {
+            title: b.serviceDetails?.title || "Nursing Care",
+            type: b.serviceDetails?.type || "Daily Care",
+            duration: b.serviceDetails?.duration || "One day One Time",
+            basePrice: Number(b.serviceDetails?.basePrice || b.priceBreakdown?.baseServicePrice || 500),
+            procedureIncluded: b.serviceDetails?.procedureIncluded || ""
+        },
         selectedConsumables: b.selectedConsumables || [],
 
-        // Completion & Reconciliation State
+        // Restored DEF-06 Pricing & Authoritative DEF-07 Reconciled Payment
+        priceBreakdown: b.priceBreakdown || {},
+        totalPrice: baseAmount,
+        updatedTotalPrice,
+        collectCashAmount,
+        outstandingAmountDue,
+        isPaid,
+        isCod: isActuallyCod,
+        paymentMethod: isPaid && !isActuallyCod ? "Online" : (isActuallyCod ? "COD" : "Online"),
+        paymentStatus: isPaid ? "Paid" : "Pending",
+        paymentDetails: isPaymentCaptured ? b.paymentDetails : (b.paymentDetails || null),
+
+        // Completion & Invoice Recovery State
         usedConsumable: b.usedConsumable || false,
         totalConsumableCharges: extraConsumables,
         extraServicePayment: extraService,
-        updatedTotalPrice,
-        outstandingAmountDue: Math.max(0, outstandingAmount),
         handmadeInvoice: b.handmadeInvoice || null,
         serviceNotes: b.serviceNotes || "",
         progressPhotos: b.progressPhotos || [],
-
-        // Payment status
-        paymentMethod: isCod ? 'COD' : 'Online',
-        paymentStatus: b.paymentStatus || 'Pending',
-        isCod,
-        isPaid,
         dailySessions: b.dailySessions || []
     };
 };
@@ -263,25 +328,45 @@ const getNurseDashboard = async (req, res) => {
 };
 
 
-// @desc    Get All Assigned Services for Nurse Field Staff (Enriched with COD/Online, Venue & Timing)
+// @desc    Get Nurse Visits List filtered by statusFilter (Active/Complete/Cancelled/All)
 // @route   GET /driver/nurse/orders/list
 // @access  Private (Driver)
 const getNurseBookings = async (req, res) => {
     try {
         const driverId = req.user.id;
+        const rawFilter = (req.query.statusFilter || req.query.tab || req.query.status || 'Active').trim();
+
+        let statusQuery = {};
+        if (rawFilter === 'Active') {
+            statusQuery = { 
+                status: { $in: ['Assigned', 'On-The-Way', 'Arrived', 'Service-Started'] } 
+            };
+        } else if (rawFilter === 'Complete') {
+            statusQuery = { status: 'Completed' };
+        } else if (rawFilter === 'Cancelled') {
+            statusQuery = { status: { $in: ['Cancelled', 'No-Show'] } };
+        } else if (rawFilter === 'All') {
+            statusQuery = {}; // All visits assigned to this nurse
+        }
+
         const bookings = await NurseBooking.find({
             assignedStaffId: driverId,
-            status: { $in: ['Assigned', 'On-The-Way', 'Arrived', 'Service-Started'] }
+            ...statusQuery
         }).sort({ createdAt: -1 }).lean();
 
         const formatted = bookings.map(b => formatBookingForNurseApp(b));
-        res.status(200).json({ success: true, count: formatted.length, data: formatted });
+
+        return res.status(200).json({ 
+            success: true, 
+            count: formatted.length, 
+            data: formatted 
+        });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// @desc    Get Detailed Nurse Booking for Field Staff (Includes Prescription Image & Daily Sessions)
+// @desc    Get Detailed Booking Profile with Authoritative Payment Reconciled State
 // @route   GET /driver/nurse/orders/detail/:bookingId
 // @access  Private (Driver)
 const getBookingDetail = async (req, res) => {
@@ -298,9 +383,12 @@ const getBookingDetail = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking not found or not assigned to you." });
         }
 
-        res.status(200).json({ success: true, data: formatBookingForNurseApp(booking) });
+        return res.status(200).json({ 
+            success: true, 
+            data: formatBookingForNurseApp(booking) 
+        });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -489,7 +577,7 @@ const arriveAtLocation = async (req, res) => {
     }
 };
 
-// @desc    Verify Start OTP (Firebase ID Token or Dynamic 4-Digit serviceOTP) & Begin Care Session
+// @desc    Verify 4-Digit Start OTP (Leading Zero Safe & Brute Force Protected)
 // @route   POST /driver/nurse/orders/verify-start-otp
 // @access  Private (Driver)
 const verifyOtpAndStartService = async (req, res) => {
@@ -515,11 +603,14 @@ const verifyOtpAndStartService = async (req, res) => {
             return res.status(200).json({
                 success: true,
                 message: "Procedure already in-progress.",
-                data: formatBookingForNurseApp(booking.toObject())
+                data: {
+                    status: "Service-Started",
+                    startedAt: booking.startedAt
+                }
             });
         }
 
-        // Security: Prevent brute-force (Max 5 attempts)
+        // Rate-limiting: Max 5 attempts
         if (booking.startOtpAttempts >= 5) {
             return res.status(429).json({ 
                 success: false, 
@@ -527,6 +618,7 @@ const verifyOtpAndStartService = async (req, res) => {
             });
         }
 
+        // NR-01: Exact string comparison with leading zeroes preserved
         const cleanInputOtp = String(otp).trim();
         const expectedOtp = String(booking.serviceOTP || "").trim();
 
@@ -543,19 +635,23 @@ const verifyOtpAndStartService = async (req, res) => {
         booking.status = 'Service-Started';
         booking.startedAt = now;
         booking.serviceOTP = null; // Single-use consumption
+        booking.startOtpAttempts = 0;
         await booking.save();
 
-        res.status(200).json({
+        return res.status(200).json({
             success: true,
             message: "Start OTP verified! Care procedure started.",
-            data: formatBookingForNurseApp(booking.toObject())
+            data: {
+                status: "Service-Started",
+                startedAt: now
+            }
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// @desc    Add Live Notes & Progress Photos During Session Timer (Clean Web URLs)
+// @desc    Add Clinical Progress Notes & Upload In-Procedure Photos
 // @route   PATCH /driver/nurse/orders/progress-update/:bookingId
 // @access  Private (Driver)
 const addProgressUpdate = async (req, res) => {
@@ -574,24 +670,28 @@ const addProgressUpdate = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking assignment not found." });
         }
 
-        if (serviceNotes) {
-            booking.serviceNotes = serviceNotes.trim();
+        if (serviceNotes && String(serviceNotes).trim() !== "") {
+            booking.serviceNotes = String(serviceNotes).trim();
         }
 
         if (req.files?.progressPhotos && req.files.progressPhotos.length > 0) {
             const newPhotos = req.files.progressPhotos.map(f => `/uploads/nurse_progress/${f.filename}`);
+            if (!Array.isArray(booking.progressPhotos)) booking.progressPhotos = [];
             booking.progressPhotos.push(...newPhotos);
         }
 
         await booking.save();
 
-        res.status(200).json({
+        return res.status(200).json({
             success: true,
             message: "Progress photos and clinical notes updated successfully.",
-            data: formatBookingForNurseApp(booking.toObject())
+            data: {
+                serviceNotes: booking.serviceNotes || "",
+                progressPhotos: booking.progressPhotos || []
+            }
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -820,7 +920,7 @@ const getAdminContact = async (req, res) => {
 };
 
 
-// @desc    Get Completed / Cancelled Service History for Nurse Driver (Figma Match)
+// @desc    Get Completed Nurse Visit History with Consistent Identifiers
 // @route   GET /driver/nurse/orders/history
 // @access  Private (Driver)
 const getDriverHistory = async (req, res) => {
@@ -832,29 +932,36 @@ const getDriverHistory = async (req, res) => {
         }).sort({ updatedAt: -1 }).lean();
 
         const history = bookings.map(b => {
-            const formattedDate = b.schedule?.startDate ? moment(b.schedule.startDate).format('DD-MMMM-YYYY') : moment(b.createdAt).format('DD-MMMM-YYYY');
+            const formattedDate = b.schedule?.startDate 
+                ? moment(b.schedule.startDate).format('YYYY-MM-DD') 
+                : moment(b.createdAt).format('YYYY-MM-DD');
+
+            const total = Number(b.totalPrice || 0) + Number(b.totalConsumableCharges || 0) + Number(b.extraServicePayment || 0);
+
             return {
-                bookingId: b._id,
-                orderId: b.bookingId || "N/A",
+                _id: b._id,
+                bookingId: b._id, // Compatible with client model
+                orderId: b.bookingId || "HKN-BOK-0000",
+                orderRef: b.bookingId || "HKN-BOK-0000",
                 patientName: b.patients?.[0]?.name || "Patient",
+                totalPrice: total,
+                status: b.status,
+                date: formattedDate,
+                time: b.schedule?.startTime || "10:00 AM",
                 location: b.assessmentLocation === 'At Hospital' 
                     ? `${b.hospitalDetails?.hospitalName || 'Hospital'} (${b.hospitalDetails?.wardName || 'Ward'})` 
                     : `${b.address?.houseNo || ''}, ${b.address?.city || ''}`,
-                date: formattedDate,
-                time: b.schedule?.startTime || "",
-                status: b.status,
-                totalPrice: Number(b.totalPrice || 0) + Number(b.totalConsumableCharges || 0) + Number(b.extraServicePayment || 0),
                 cancelReason: b.cancelReason || null
             };
         });
 
-        res.status(200).json({
+        return res.status(200).json({
             success: true,
             totalOrders: history.length,
             data: history
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 

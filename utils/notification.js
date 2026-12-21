@@ -23,6 +23,7 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
 
         const cleanTargetId = targetId?._id ? targetId._id : targetId;
 
+        // 1. Save in MongoDB UserNotification inbox if recipient is user
         if (targetType === 'user') {
             try {
                 await UserNotification.create({
@@ -38,6 +39,7 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             }
         }
 
+        // 2. Save in MongoDB DriverNotification inbox if recipient is driver
         if (targetType === 'driver') {
             try {
                 await DriverNotification.create({
@@ -78,21 +80,30 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             let channelId = "high_importance_channel";
             let soundName = "default";
 
-            // PH-10 & Nurse channel routing
+            // NR-05 & Pharmacy driver channels
             if (targetType === 'driver') {
-                if (recipient?.vendorType === 'Pharmacy') {
-                    channelId = "pharmacy_incoming_orders_v1";
-                    soundName = "pharmacy_order_alert";
-                } else if (recipient?.vendorType === 'Nurse') {
+                if (recipient?.vendorType === 'Nurse') {
                     channelId = "nurse_incoming_visits_v1";
+                    soundName = "pharmacy_order_alert";
+                } else if (recipient?.vendorType === 'Pharmacy') {
+                    channelId = "pharmacy_incoming_orders_v1";
                     soundName = "pharmacy_order_alert";
                 }
             }
 
+            // NR-05 Privacy Rule: Ensure NO patient PII in notification payload
+            const safeTitle = (targetType === 'driver' && recipient?.vendorType === 'Nurse')
+                ? "New Patient Visit Assigned" 
+                : String(title);
+
+            const safeBody = (targetType === 'driver' && recipient?.vendorType === 'Nurse')
+                ? "You have a new nursing visit assignment. Open app to view schedule."
+                : String(body);
+
             const message = {
                 notification: { 
-                    title: String(title), 
-                    body: String(body) 
+                    title: safeTitle, 
+                    body: safeBody 
                 },
                 data: {
                     ...stringifiedData,
