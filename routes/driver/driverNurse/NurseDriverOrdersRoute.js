@@ -60,7 +60,9 @@ router.post('/orders/verify-start-otp', protect('driver'), verifyOtpAndStartServ
 
 router.patch('/orders/progress-update/:bookingId', protect('driver'), nurseProgressUpload, addProgressUpdate);
 
+// 1. Completion & Invoice (Primary + Alias for QA / Flutter)
 router.post('/orders/submit-completion/:bookingId', protect('driver'), nurseProgressUpload, submitServiceCompletion);
+router.post('/orders/completion-submit/:bookingId', protect('driver'), nurseProgressUpload, submitServiceCompletion);
 
 router.post('/orders/verify-complete-otp', protect('driver'), verifyCompleteOtp);
 
@@ -71,6 +73,8 @@ router.get('/orders/history', protect('driver'), getDriverHistory); // My Histor
 router.get('/terms', protect('driver'), getTermsAndConditions); // Terms page
 router.get('/about', protect('driver'), getAboutContent); // About page
 
+// 2. Patient No-Show (Primary with JSON body + Param Alias)
 router.post('/orders/no-show', protect('driver'), reportNurseNoShow);
+router.post('/orders/no-show/:bookingId', protect('driver'), reportNurseNoShow);
 
 module.exports = router;

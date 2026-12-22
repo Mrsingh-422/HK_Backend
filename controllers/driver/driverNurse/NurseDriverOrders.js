@@ -16,49 +16,58 @@ const EmergencyContact = require('../../../models/EmergencyContact');
 const { sendEmailOTP } = require('../../../utils/emailService');
 
 
-// Helper: Authoritative booking formatter with online payment reconciliation & DEF-06 restored fields
+// Helper: Authoritative booking formatter for Flutter Driver App
 const formatBookingForNurseApp = (b) => {
-    // 1. Authoritative Online Payment Gateway Reconciliation (DEF-07)
-    const isPaymentCaptured = b.paymentDetails && (
-        b.paymentDetails.status === 'captured' || 
-        b.paymentDetails.status === 'Paid'
+    // 1. DEF-07: Authoritative Payment Gateway State Reconciliation
+    const isPaymentCaptured = Boolean(
+        b.paymentDetails && (
+            b.paymentDetails.status === 'captured' || 
+            b.paymentDetails.status === 'Paid'
+        )
     );
 
     const rawMethod = String(b.paymentMethod || '').trim().toUpperCase();
     const isActuallyCod = !isPaymentCaptured && (rawMethod === 'COD' || rawMethod.includes('CASH'));
     const isPaid = isPaymentCaptured || b.paymentStatus === 'Paid' || b.paymentStatus === 'Done';
 
-    // 2. Pricing & Reconciliation
+    // 2. Accurate Outstanding Billing
     const baseAmount = Number(b.totalPrice || b.priceBreakdown?.totalPrice || 0);
     const extraConsumables = Number(b.totalConsumableCharges || 0);
     const extraService = Number(b.extraServicePayment || 0);
     const updatedTotalPrice = baseAmount + extraConsumables + extraService;
 
-    // If prepaid online, only collect extras on doorstep; if COD, collect full updated amount
     let collectCashAmount = 0;
     let outstandingAmountDue = 0;
 
     if (isPaid && !isActuallyCod) {
+        // Prepaid online: Only collect extras if added at doorstep
         collectCashAmount = extraConsumables + extraService;
         outstandingAmountDue = extraConsumables + extraService;
     } else if (isActuallyCod) {
+        // COD visit: Collect full amount + extras
         collectCashAmount = updatedTotalPrice;
         outstandingAmountDue = updatedTotalPrice;
     }
 
-    // 3. Location & Coordinates (GeoJSON [longitude, latitude])
+    // 3. DEF-06: Real Hospital Name Resolution (No generic fallback)
     const isHospital = b.assessmentLocation === 'At Hospital';
-    let destinationCoordinates = [76.7179, 30.7046];
+    let resolvedHospitalName = "Partner Hospital";
 
+    if (b.hospitalDetails?.hospitalId?.name) {
+        resolvedHospitalName = b.hospitalDetails.hospitalId.name;
+    } else if (b.hospitalDetails?.hospitalName && b.hospitalDetails.hospitalName !== "Hospital") {
+        resolvedHospitalName = b.hospitalDetails.hospitalName;
+    }
+
+    // 4. Coordinates (GeoJSON [longitude, latitude])
+    let destinationCoordinates = [76.7179, 30.7046];
     if (isHospital && b.hospitalDetails?.location?.coordinates) {
         destinationCoordinates = b.hospitalDetails.location.coordinates;
     } else if (b.address?.location?.coordinates) {
         destinationCoordinates = b.address.location.coordinates;
     }
 
-    const resolvedHospitalName = b.hospitalDetails?.hospitalName || "Partner Hospital";
-
-    // 4. Formatted Schedule Dates (DEF-06)
+    // 5. DEF-06: Formatted Schedule Date & Time with strict AM/PM
     let formattedScheduleDate = "Today";
     let formattedScheduleTime = "10:00 AM";
 
@@ -66,24 +75,26 @@ const formatBookingForNurseApp = (b) => {
         formattedScheduleDate = moment(b.schedule.startDate).format("DD MMM YYYY");
     }
     if (b.schedule?.startTime) {
-        formattedScheduleTime = b.schedule.startTime;
+        const parsedTime = moment(b.schedule.startTime, ["HH:mm", "hh:mm A"]);
+        formattedScheduleTime = parsedTime.isValid() ? parsedTime.format("hh:mm A") : b.schedule.startTime;
     }
 
-    // 5. 15-Minute No-Show Waiting Window
+    // 6. 15-Minute No-Show Waiting Window Check
     const arrivedAtTime = b.arrivedAt ? new Date(b.arrivedAt) : null;
     const noShowEligibleAt = b.noShowEligibleAt ? new Date(b.noShowEligibleAt) : (arrivedAtTime ? new Date(arrivedAtTime.getTime() + 15 * 60 * 1000) : null);
     const noShowAllowed = Boolean(arrivedAtTime && new Date() >= noShowEligibleAt && b.status === 'Arrived');
 
     return {
         _id: b._id,
-        bookingId: b.bookingId,
-        orderId: b.bookingId, // Alias for client compatibility
+        bookingId: String(b._id), // NR-02: Holds MongoDB ID for client model
+        orderId: b.bookingId || "HKN-BOK-0000", // NR-02: Holds readable ref (HKN-...)
+        orderRef: b.bookingId || "HKN-BOK-0000",
         assignedStaffId: b.assignedStaffId || null,
         status: b.status,
         driverAccepted: b.driverAccepted ?? false,
         acceptedAt: b.acceptedAt ?? null,
         assignedAt: b.createdAt ?? null,
-        expiresAt: b.schedule?.startDate ? new Date(new Date(b.schedule.startDate).getTime() + 30 * 60 * 1000) : null,
+        expiresAt: b.expiresAt || (b.schedule?.startDate ? new Date(new Date(b.schedule.startDate).getTime() + 30 * 60 * 1000) : null),
         journeyStartedAt: b.journeyStartedAt ?? null,
         arrivedAt: b.arrivedAt ?? null,
         noShowEligibleAt,
@@ -95,17 +106,17 @@ const formatBookingForNurseApp = (b) => {
         createdAt: b.createdAt,
         updatedAt: b.updatedAt,
 
-        // Restored DEF-06 Schedule Fields
+        // Restored Schedule (DEF-06)
         schedule: {
             startDate: b.schedule?.startDate || b.createdAt,
-            startTime: b.schedule?.startTime || "10:00 AM",
+            startTime: formattedScheduleTime,
             endTime: b.schedule?.endTime || "12:00 PM",
             duration: b.schedule?.duration || "One day One Time"
         },
         formattedScheduleDate,
         formattedScheduleTime,
 
-        // Assessment Location & Both Hospital Name Aliases
+        // Both Hospital Name Aliases
         assessmentLocation: b.assessmentLocation || 'At Home',
         destinationCoordinates,
         destinationAddress: isHospital ? {
@@ -132,7 +143,7 @@ const formatBookingForNurseApp = (b) => {
             location: { type: "Point", coordinates: destinationCoordinates }
         } : null,
 
-        // Patients & Health Details
+        // Patients & Medical Info
         patients: b.patients || [],
         healthDetails: b.healthDetails || {},
         serviceDetails: {
@@ -144,7 +155,7 @@ const formatBookingForNurseApp = (b) => {
         },
         selectedConsumables: b.selectedConsumables || [],
 
-        // Restored DEF-06 Pricing & Authoritative DEF-07 Reconciled Payment
+        // Financial Breakdown (DEF-07 Reconciled)
         priceBreakdown: b.priceBreakdown || {},
         totalPrice: baseAmount,
         updatedTotalPrice,
@@ -156,7 +167,7 @@ const formatBookingForNurseApp = (b) => {
         paymentStatus: isPaid ? "Paid" : "Pending",
         paymentDetails: isPaymentCaptured ? b.paymentDetails : (b.paymentDetails || null),
 
-        // Completion & Invoice Recovery State
+        // Completion Recovery State
         usedConsumable: b.usedConsumable || false,
         totalConsumableCharges: extraConsumables,
         extraServicePayment: extraService,
@@ -335,24 +346,34 @@ const getNurseBookings = async (req, res) => {
     try {
         const driverId = req.user.id;
         const rawFilter = (req.query.statusFilter || req.query.tab || req.query.status || 'Active').trim();
+        const now = new Date();
 
         let statusQuery = {};
         if (rawFilter === 'Active') {
             statusQuery = { 
-                status: { $in: ['Assigned', 'On-The-Way', 'Arrived', 'Service-Started'] } 
+                status: { $in: ['Assigned', 'On-The-Way', 'Arrived', 'Service-Started'] },
+                // NR-03: Exclude offers that are expired and not yet accepted
+                $or: [
+                    { driverAccepted: true },
+                    { expiresAt: null },
+                    { expiresAt: { $gt: now } }
+                ]
             };
         } else if (rawFilter === 'Complete') {
             statusQuery = { status: 'Completed' };
         } else if (rawFilter === 'Cancelled') {
             statusQuery = { status: { $in: ['Cancelled', 'No-Show'] } };
         } else if (rawFilter === 'All') {
-            statusQuery = {}; // All visits assigned to this nurse
+            statusQuery = {};
         }
 
         const bookings = await NurseBooking.find({
             assignedStaffId: driverId,
             ...statusQuery
-        }).sort({ createdAt: -1 }).lean();
+        })
+        .populate('hospitalDetails.hospitalId', 'name address location')
+        .sort({ createdAt: -1 })
+        .lean();
 
         const formatted = bookings.map(b => formatBookingForNurseApp(b));
 
@@ -392,12 +413,12 @@ const getBookingDetail = async (req, res) => {
     }
 };
 
-// @desc    Field Staff Accepts or Rejects Assigned Duty (Deadlock Fixed & Real-Time Sync)
+// @desc    Accept or Reject Assigned Booking (Blocks Late Acceptance of Expired Offers)
 // @route   PATCH /driver/nurse/orders/respond/:bookingId
 // @access  Private (Driver)
 const respondToBooking = async (req, res) => {
     try {
-        const { bookingId } = req.params;
+        const targetId = req.params.bookingId || req.params.id;
         const { action } = req.body;
         const driverId = req.user.id;
 
@@ -405,17 +426,25 @@ const respondToBooking = async (req, res) => {
             return res.status(400).json({ success: false, message: "action must be 'Accept' or 'Reject'." });
         }
 
-        const isObjectId = mongoose.isValidObjectId(bookingId);
+        const isObjectId = mongoose.isValidObjectId(targetId);
         const booking = await NurseBooking.findOne({
             assignedStaffId: driverId,
-            ...(isObjectId ? { _id: bookingId } : { bookingId })
-        });
+            ...(isObjectId ? { _id: targetId } : { bookingId: targetId })
+        }).populate('hospitalDetails.hospitalId', 'name address location');
 
         if (!booking) {
             return res.status(404).json({ success: false, message: "Booking assignment not found." });
         }
 
         if (action === 'Accept') {
+            // NR-03: Block late acceptance if offer is expired
+            if (booking.expiresAt && new Date() > new Date(booking.expiresAt) && !booking.driverAccepted) {
+                return res.status(400).json({
+                    success: false,
+                    message: "This assignment offer has expired. You cannot accept it anymore."
+                });
+            }
+
             booking.driverAccepted = true;
             booking.acceptedAt = new Date();
             booking.status = 'Assigned';
@@ -434,6 +463,7 @@ const respondToBooking = async (req, res) => {
             booking.driverAccepted = false;
             booking.assignedStaffId = null;
             booking.status = 'Pending';
+            if (!Array.isArray(booking.rejectedBy)) booking.rejectedBy = [];
             booking.rejectedBy.push(driverId);
             await booking.save();
 
@@ -445,7 +475,7 @@ const respondToBooking = async (req, res) => {
             });
         }
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -992,20 +1022,24 @@ const getAboutContent = async (req, res) => {
 };
 
 // REPORT NURSE NO-SHOW (With Bureau Wallet Compensation Credit)
-// Endpoint: POST /driver/nurse/orders/no-show
-// @desc    Report Patient No-Show by Staff Nurse (Accurate COD vs Online Financial Separation)
-// @route   POST /driver/nurse/orders/no-show
+// @desc    Report Patient No-Show after 15-Minute Waiting Period (Supports Param & Body)
+// @route   POST /driver/nurse/orders/no-show OR POST /driver/nurse/orders/no-show/:bookingId
 // @access  Private (Driver)
 const reportNurseNoShow = async (req, res) => {
     try {
-        const { bookingId, comments } = req.body;
+        const targetId = req.params.bookingId || req.params.id || req.body.bookingId;
+        const { comments } = req.body;
         const driverId = req.user.id;
 
-        const isObjectId = mongoose.isValidObjectId(bookingId);
+        if (!targetId) {
+            return res.status(400).json({ success: false, message: "bookingId is required." });
+        }
+
+        const isObjectId = mongoose.isValidObjectId(targetId);
         const booking = await NurseBooking.findOne({
             assignedStaffId: driverId,
-            ...(isObjectId ? { _id: bookingId } : { bookingId })
-        });
+            ...(isObjectId ? { _id: targetId } : { bookingId: targetId })
+        }).populate('hospitalDetails.hospitalId', 'name address location');
 
         if (!booking) {
             return res.status(404).json({ success: false, message: "Booking assignment not found." });
@@ -1018,7 +1052,7 @@ const reportNurseNoShow = async (req, res) => {
             });
         }
 
-        // Enforce 15-Minute Waiting Rule
+        // Enforce 15-Minute Waiting Policy
         const now = new Date();
         const arrivedTime = new Date(booking.arrivedAt).getTime();
         const elapsedMinutes = (now.getTime() - arrivedTime) / (60 * 1000);
@@ -1028,6 +1062,7 @@ const reportNurseNoShow = async (req, res) => {
             return res.status(400).json({
                 success: false,
                 noShowAllowed: false,
+                remainingMinutes: remainingMins,
                 message: `Hospital policy requires waiting at least 15 minutes. Please wait ${remainingMins} more minute(s) before reporting No-Show.`
             });
         }
@@ -1051,14 +1086,14 @@ const reportNurseNoShow = async (req, res) => {
         // Release Nurse back to Available
         await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available', isOnline: true } });
 
-        res.status(200).json({
+        return res.status(200).json({
             success: true,
             message: "Patient No-Show logged successfully. Nurse released.",
             noShowFeeApplied: noShowFee,
             data: formatBookingForNurseApp(booking.toObject())
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
