@@ -82,14 +82,18 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
 
             // NR-05 & Pharmacy driver channels
             if (targetType === 'driver') {
-                if (recipient?.vendorType === 'Nurse') {
-                    channelId = "nurse_incoming_visits_v1";
-                    soundName = "pharmacy_order_alert";
-                } else if (recipient?.vendorType === 'Pharmacy') {
-                    channelId = "pharmacy_incoming_orders_v1";
-                    soundName = "pharmacy_order_alert";
-                }
-            }
+    if (recipient?.vendorType === 'Pharmacy') {
+        channelId = "pharmacy_incoming_orders_v1";
+        soundName = "pharmacy_order_alert";
+    } else if (recipient?.vendorType === 'Nurse') {
+        channelId = "nurse_incoming_visits_v1";
+        soundName = "pharmacy_order_alert";
+    } else if (recipient?.vendorType === 'Lab') {
+        channelId = "lab_incoming_orders_v1";
+        soundName = "pharmacy_order_alert";
+    }
+}
+
 
             // NR-05 Privacy Rule: Ensure NO patient PII in notification payload
             const safeTitle = (targetType === 'driver' && recipient?.vendorType === 'Nurse')

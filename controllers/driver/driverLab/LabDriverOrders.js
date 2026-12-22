@@ -308,48 +308,237 @@ const getDriverOrders = async (req, res) => {
     }
 };
 
-// Get Single Lab Booking Detail (Figma Screen 23)
+// @desc    Get Single Lab Booking Detail with Dual Destinations & Real Timestamps
+// @route   GET /driver/lab/orders/detail/:id
+// @access  Private (Driver)
 const getOrderDetail = async (req, res) => {
     try {
-        const { bookingId } = req.params;
-        const order = await LabBooking.findById(bookingId)
-            .populate('userId', 'name phone address')
-            .populate('items.tests.testId', 'testName discountPrice amount')
-            .populate('items.packages.packageId', 'packageName offerPrice mrp');
-
-        if (!order) return res.status(404).json({ message: "Booking not found" });
-        res.json({ success: true, data: order });
-    } catch (error) { res.status(500).json({ message: error.message }); }
-};
-
-// Respond to Assigned Order (Figma Screen 9 "Accept" Action)
-const respondToOrder = async (req, res) => {
-    try {
-        const { action } = req.body; 
-        const { orderId } = req.params;
+        const targetId = req.params.id || req.params.bookingId;
         const driverId = req.user.id;
 
-        const driver = await Driver.findById(driverId);
-        if (action === 'Accept' && driver.status !== 'Available') {
-            return res.status(400).json({ success: false, message: "You are currently Busy with another trip." });
+        const isObjectId = mongoose.isValidObjectId(targetId);
+        const query = isObjectId ? { _id: targetId } : { bookingId: String(targetId).trim() };
+
+        const order = await LabBooking.findOne(query)
+            .populate('userId', 'name phone address')
+            .populate('labId', 'name phone address location profileImage')
+            .populate('items.tests.testId', 'testName discountPrice amount sampleType')
+            .populate('items.packages.packageId', 'packageName offerPrice mrp')
+            .lean();
+
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        const order = await LabBooking.findById(orderId);
-        if (!order) return res.status(404).json({ message: "Order not found" });
+        // Ownership check: 403 Forbidden on cross-driver access
+        if (order.phlebotomistId && String(order.phlebotomistId) !== String(driverId)) {
+            return res.status(403).json({ success: false, message: "Access Denied: This task belongs to another phlebotomist." });
+        }
+
+        const labCoordinates = order.labId?.location?.coordinates || [
+            order.labId?.location?.lng || 76.74,
+            order.labId?.location?.lat || 30.69
+        ];
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                _id: order._id,
+                bookingId: order.bookingId,
+                status: order.status,
+                collectionType: order.collectionType,
+                appointmentDate: order.appointmentDate,
+                appointmentTime: order.appointmentTime,
+                totalPrice: Number(order.totalPrice || order.billSummary?.totalAmount || 0),
+                paymentMethod: order.paymentMethod || 'COD',
+                paymentStatus: order.paymentStatus || 'Pending',
+                isPaid: order.paymentStatus === 'Paid',
+
+                // Dual Destination Routing (LB-04)
+                address: {
+                    name: order.address?.name || order.userId?.name || "Patient",
+                    phone: order.address?.phone || order.userId?.phone || "",
+                    houseNo: order.address?.houseNo || "",
+                    city: order.address?.city || "Mohali",
+                    pincode: order.address?.pincode || "",
+                    lat: Number(order.address?.lat || 30.71),
+                    lng: Number(order.address?.lng || 76.72)
+                },
+                assignedLab: {
+                    _id: order.labId?._id,
+                    name: order.labId?.name || "HK Central Lab",
+                    phone: order.labId?.phone || "+919876543210",
+                    address: order.labId?.address || "Mohali Center",
+                    location: {
+                        type: "Point",
+                        coordinates: labCoordinates
+                    }
+                },
+
+                patients: order.patients || [],
+                items: order.items || { tests: [], packages: [] },
+
+                // Timestamps (LB-05)
+                createdAt: order.createdAt,
+                startedAt: order.startedAt || null,
+                arrivedAt: order.arrivedAt || null,
+                collectedAt: order.collectedAt || null,
+                sampleTransitStartedAt: order.sampleTransitStartedAt || null,
+                sampleDeliveredToLabAt: order.sampleDeliveredToLabAt || null,
+                depositedAt: order.depositedAt || order.sampleDeliveredToLabAt || null,
+                labDepositName: order.labDepositName || null
+            }
+        });
+    } catch (error) { 
+        return res.status(500).json({ success: false, message: error.message }); 
+    }
+};
+
+
+
+
+
+// @desc    Get Assigned Lab's Authorized Tests and Packages Catalogue
+// @route   GET /driver/lab/catalogue
+// @access  Private (Driver)
+const getLabCatalogue = async (req, res) => {
+    try {
+        const driverId = req.user.id;
+        const driver = await Driver.findById(driverId).select('vendorId').lean();
+
+        if (!driver || !driver.vendorId) {
+            return res.status(400).json({ success: false, message: "Driver is not linked to any authorized laboratory." });
+        }
+
+        const labId = driver.vendorId;
+
+        const [tests, packages] = await Promise.all([
+            LabTest.find({ labId, isActive: true })
+                .select('_id testName discountPrice amount sampleType')
+                .sort({ testName: 1 })
+                .lean(),
+            LabPackage.find({ labId, isActive: true })
+                .select('_id packageName offerPrice mrp totalTestsIncluded')
+                .sort({ packageName: 1 })
+                .lean()
+        ]);
+
+        const formattedTests = tests.map(t => ({
+            _id: t._id,
+            name: t.testName,
+            price: Number(t.discountPrice || t.amount || 0),
+            sampleType: t.sampleType || "Blood"
+        }));
+
+        const formattedPackages = packages.map(p => ({
+            _id: p._id,
+            name: p.packageName,
+            price: Number(p.offerPrice || p.mrp || 0),
+            totalTestsIncluded: p.totalTestsIncluded || 0
+        }));
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                tests: formattedTests,
+                packages: formattedPackages
+            }
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// @desc    Accept or Reject Lab Booking Offer (Atomic Conditional Race Lock)
+// @route   POST /driver/lab/orders/respond/:id
+// @access  Private (Driver)
+const respondToOrder = async (req, res) => {
+    try {
+        const targetId = req.params.id || req.params.orderId || req.body.orderId;
+        const { action, cancelReason, additionalComments } = req.body;
+        const driverId = req.user.id;
+
+        if (!targetId || !action) {
+            return res.status(400).json({ success: false, message: "Booking ID and action ('Accept' or 'Reject') are required." });
+        }
+
+        const isObjectId = mongoose.isValidObjectId(targetId);
+        const query = isObjectId ? { _id: targetId } : { bookingId: String(targetId).trim() };
 
         if (action === 'Accept') {
-            order.status = 'Phlebotomist Assigned'; 
-            await Driver.findByIdAndUpdate(driverId, { status: 'Busy' });
-            await order.save();
-        } else {
-            await LabBooking.findByIdAndUpdate(orderId, {
-                $addToSet: { rejectedBy: driverId },
-                phlebotomistId: null,
-                status: 'Confirmed'
+            const driver = await Driver.findById(driverId);
+            if (driver.status === 'Busy') {
+                return res.status(400).json({ success: false, message: "You are currently busy with another collection task." });
+            }
+
+            // LB-01 Atomic Lock: Only win offer if order is unassigned or assigned to this driver
+            const order = await LabBooking.findOneAndUpdate(
+                {
+                    ...query,
+                    status: { $in: ['Pending', 'Confirmed', 'Phlebotomist Assigned'] },
+                    $or: [
+                        { phlebotomistId: null },
+                        { phlebotomistId: driverId }
+                    ]
+                },
+                {
+                    $set: {
+                        phlebotomistId: driverId,
+                        status: 'Phlebotomist Assigned'
+                    }
+                },
+                { new: true }
+            );
+
+            // 409 Conflict if another phlebotomist claimed the offer first
+            if (!order) {
+                return res.status(409).json({ 
+                    success: false, 
+                    message: "Order has already been assigned to another driver." 
+                });
+            }
+
+            // Lock driver to Busy
+            await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Busy' } });
+
+            return res.status(200).json({ 
+                success: true, 
+                message: "Booking accepted.",
+                data: {
+                    _id: order._id,
+                    bookingId: order.bookingId,
+                    status: order.status
+                }
             });
         }
-        res.json({ success: true, message: `Order ${action}ed successfully` });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+
+        if (action === 'Reject') {
+            await LabBooking.findOneAndUpdate(
+                query,
+                {
+                    $addToSet: { rejectedBy: driverId },
+                    $set: {
+                        phlebotomistId: null,
+                        status: 'Confirmed',
+                        cancelReason: cancelReason || "Declined by phlebotomist",
+                        noShowComments: additionalComments || ""
+                    }
+                }
+            );
+
+            // Keep driver Available
+            await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available' } });
+
+            return res.status(200).json({ 
+                success: true, 
+                message: "Booking rejected." 
+            });
+        }
+
+        return res.status(400).json({ success: false, message: "Invalid action. Use 'Accept' or 'Reject'." });
+    } catch (error) { 
+        return res.status(500).json({ success: false, message: error.message }); 
+    }
 };
 
 // Start Trip Delivery (Figma Screen 9 "Start Service" Button)
@@ -549,67 +738,64 @@ const startSampleTransitToLab = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
-// @desc    Phlebotomist deposits sample at lab reception & releases driver status to Available
-// @route   POST /driver/lab/orders/deliver-lab/:orderId
+// @desc    Phlebotomist Deposits Sample at Lab (Persists depositedAt in UTC ISO 8601)
+// @route   POST /driver/lab/orders/deliver-lab/:id
 // @access  Private (Driver)
 const deliverSampleToLab = async (req, res) => {
     try {
-        const { orderId } = req.params;
+        const targetId = req.params.id || req.params.orderId;
         const { labDepositName } = req.body; 
         const driverId = req.user.id;
 
-        const isObjectId = mongoose.isValidObjectId(orderId);
+        const isObjectId = mongoose.isValidObjectId(targetId);
         const query = {
-            ...(isObjectId ? { _id: orderId } : { bookingId: String(orderId).trim() }),
+            ...(isObjectId ? { _id: targetId } : { bookingId: String(targetId).trim() }),
             phlebotomistId: driverId
         };
 
-        const order = await LabBooking.findOne(query)
-            .populate('userId', 'name phone fcmToken')
-            .populate('labId', 'name');
+        const order = await LabBooking.findOne(query).populate('userId', 'name phone fcmToken');
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found or unauthorized access." });
+        }
 
-        if (!order) return res.status(404).json({ success: false, message: "Order not found or unauthorized." });
+        const now = new Date();
+        const depositDesk = labDepositName || "Main Pathology Processing Desk";
 
-        // Update status to 'Sample Delivered to Lab'
         order.status = 'Sample Delivered to Lab';
-        order.labDepositName = labDepositName || order.labId?.name || "Lab Sample Processing Center";
-        order.depositedAt = new Date();
-        order.sampleDeliveredToLabAt = new Date();
+        order.labDepositName = depositDesk;
+        order.depositedAt = now;
+        order.sampleDeliveredToLabAt = now;
         await order.save();
 
-        // Release Phlebotomist Driver back to Available
+        // Release Phlebotomist back to Available
         await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available', isOnline: true } });
 
-        // Notify Patient
-        if (order.userId) {
+        // Alert Patient
+        if (order.userId?._id) {
             try {
                 await sendPushNotification(
                     order.userId._id,
                     'user',
-                    "🏥 Sample Delivered to Lab",
-                    `Your diagnostic sample has been safely delivered to ${order.labDepositName}. Testing will begin shortly.`,
-                    {
-                        type: 'LAB_SAMPLE_DELIVERED',
-                        serviceType: 'Lab',
-                        bookingId: String(order.bookingId),
-                        id: String(order._id),
-                        status: 'Sample Delivered to Lab',
-                        click_action: 'FLUTTER_NOTIFICATION_CLICK'
-                    }
+                    "Sample Delivered to Lab 🏥",
+                    `Your diagnostic sample has been safely deposited at ${depositDesk}. Testing will begin shortly.`,
+                    { bookingId: String(order.bookingId), type: 'lab_sample_delivered' }
                 );
-            } catch (e) {
-                console.error("Sample Delivered Push Error:", e.message);
-            }
+            } catch (e) {}
         }
 
-        res.status(200).json({ 
+        return res.status(200).json({ 
             success: true, 
-            message: "Sample delivered to lab successfully. Phlebotomist is now Available!", 
-            data: order 
+            message: "Sample delivered to lab successfully.", 
+            data: {
+                _id: order._id,
+                bookingId: order.bookingId,
+                status: "Sample Delivered to Lab",
+                depositedAt: now.toISOString(),
+                labDepositName: depositDesk
+            } 
         });
     } catch (error) { 
-        console.error("Deliver Sample To Lab Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 
@@ -976,33 +1162,58 @@ const getAboutContent = async (req, res) => {
     }
 };
 
-// ==========================================
-// 5. RAZORPAY DOORSTEP PAYMENT FLOW
-// ==========================================
-
+// @desc    Generate Doorstep Payment QR Code with Genuine UPI URI
+// @route   POST /driver/lab/orders/doorstep-payment/:id
+// @access  Private (Driver)
 const createDoorstepOrder = async (req, res) => {
     try {
-        const { bookingId } = req.params;
+        const targetId = req.params.id || req.params.bookingId;
         const driverId = req.user.id;
 
-        const booking = await LabBooking.findOne({ _id: bookingId, phlebotomistId: driverId });
-        if (!booking) return res.status(404).json({ success: false, message: "Active booking not found" });
+        const isObjectId = mongoose.isValidObjectId(targetId);
+        const query = {
+            ...(isObjectId ? { _id: targetId } : { bookingId: String(targetId).trim() }),
+            phlebotomistId: driverId
+        };
 
-        const amountToPay = booking.totalPrice || 100; 
+        const booking = await LabBooking.findOne(query).populate('labId', 'name bankDetails');
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Active booking not found or unauthorized access." });
+        }
 
-        const receiptId = `receipt_doorstep_${bookingId.substring(18)}_${Date.now()}`;
-        const order = await createRazorpayOrder(amountToPay, receiptId);
+        const amountDue = Number(booking.totalPrice || booking.billSummary?.totalAmount || 0);
+        if (amountDue <= 0) {
+            return res.status(400).json({ success: false, message: "Amount due must be greater than zero." });
+        }
 
-        res.status(200).json({
+        const receiptId = `rcpt_${String(booking.bookingId).replace(/\D/g, '').slice(-6)}_${Date.now().toString().slice(-4)}`;
+        const razorpayOrder = await createRazorpayOrder(amountDue, receiptId);
+
+        // Merchant VPA from Lab Bank Details or Platform Fallback
+        const merchantVpa = booking.labId?.bankDetails?.upiId || "healthkangaroo@icici";
+        const merchantName = booking.labId?.name || "Health Kangaroo Lab";
+
+        // Standard Indian UPI Deep-Link Format
+        const upiUri = `upi://pay?pa=${merchantVpa}&pn=${encodeURIComponent(merchantName)}&am=${amountDue.toFixed(2)}&cu=INR&tr=${razorpayOrder.id}&tn=${encodeURIComponent('Lab Test ' + booking.bookingId)}`;
+        const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(upiUri)}`;
+        const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15-Minute Expiry
+
+        return res.status(200).json({
             success: true,
-            orderId: order.id,
-            amount: amountToPay,
-            currency: "INR",
-            keyId: process.env.RAZORPAY_KEY_ID
+            data: {
+                razorpayOrderId: razorpayOrder.id,
+                qrString: upiUri,
+                upiUri: upiUri,
+                qrImageUrl: qrImageUrl,
+                currency: "INR",
+                amountDue: amountDue,
+                expiresAt: expiresAt,
+                qrExpiresAt: expiresAt
+            }
         });
     } catch (error) {
-        console.error("Doorstep Payment Order Creation Failure:", error);
-        res.status(500).json({ message: "Internal Server Error", error: error.message });
+        console.error("Doorstep Payment Creation Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -1229,6 +1440,7 @@ module.exports = {
     getLabDashboard,
     getDriverOrders,
     getOrderDetail,
+    getLabCatalogue,
     respondToOrder,
     startDelivery,
     arriveAtLocation,

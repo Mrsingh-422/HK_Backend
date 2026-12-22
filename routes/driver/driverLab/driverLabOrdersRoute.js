@@ -35,7 +35,8 @@ const {
     getAvailableTests,
     getAvailablePackages,
     getPackageDetail,
-    rejectOrderWithReason
+    rejectOrderWithReason,
+    getLabCatalogue
 } = require('../../../controllers/driver/driverLab/LabDriverOrders');
 
 // Base URL: /driver/lab
@@ -57,13 +58,20 @@ router.get('/contact-admin', protect('driver'), getAdminContact);
 // ==========================================
 router.get('/dashboard', protect('driver'), getLabDashboard);
 router.get('/orders/list', protect('driver'), getDriverOrders);
-router.get('/orders/detail/:bookingId', protect('driver'), getOrderDetail);
-router.post('/orders/respond/:orderId', protect('driver'), respondToOrder);
+// LB-04 & LB-05: Detail & Lab Deposit Confirmation
+router.get('/orders/detail/:id', protect('driver'), getOrderDetail);
+router.post('/orders/deliver-lab/:id', protect('driver'), deliverSampleToLab);
+
+router.get('/catalogue', protect('driver'), getLabCatalogue);
+// LB-01: Single Standardized Response Route (Accepts :id or :orderId)
+router.post('/orders/respond/:id', protect('driver'), respondToOrder);
+router.post('/orders/respond', protect('driver'), respondToOrder);
+
 router.patch('/orders/start/:orderId', protect('driver'), startDelivery); 
 router.patch('/orders/arrive/:orderId', protect('driver'), arriveAtLocation); 
 router.post('/orders/verify-otp', protect('driver'), verifySampleCollection); 
 router.patch('/orders/transit-to-lab/:orderId', protect('driver'), startSampleTransitToLab);
-router.post('/orders/deliver-lab/:orderId', protect('driver'), deliverSampleToLab);
+// router.post('/orders/deliver-lab/:orderId', protect('driver'), deliverSampleToLab);
 
 router.post('/orders/no-response/:orderId', protect('driver'), reportNoResponse); 
 
@@ -87,8 +95,9 @@ router.get('/about', protect('driver'), getAboutContent);
 // ==========================================
 // 5. DOORSTEP PAYMENT PATHS
 // ==========================================
-router.post('/orders/doorstep-payment/:bookingId', protect('driver'), createDoorstepOrder); 
-router.post('/orders/verify-doorstep-payment/:bookingId', protect('driver'), verifyDoorstepPayment); 
+// LB-02: Doorstep Payment QR & Verification
+router.post('/orders/doorstep-payment/:id', protect('driver'), createDoorstepOrder);
+router.post('/orders/verify-doorstep-payment/:id', protect('driver'), verifyDoorstepPayment);
 router.post('/orders/collect-cash/:bookingId', protect('driver'), collectCashPayment); 
 
 // ==========================================
