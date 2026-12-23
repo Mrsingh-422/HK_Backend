@@ -833,10 +833,9 @@ ensureDir(labReportDir);
 const labReportUpload = multer({
     storage: multer.diskStorage({
         destination: (req, file, cb) => cb(null, labReportDir),
-        filename: (req, file, cb) => cb(null, `temp-report-${Date.now()}${path.extname(file.originalname)}`)
+        filename: (req, file, cb) => cb(null, `report-${Date.now()}${path.extname(file.originalname)}`)
     }),
     fileFilter: (req, file, cb) => {
-        // Strictly allow ONLY PDF uploads for lab reports to prevent malicious files
         if (file.mimetype === 'application/pdf') {
             cb(null, true);
         } else {
@@ -844,7 +843,10 @@ const labReportUpload = multer({
         }
     },
     limits: { fileSize: 15 * 1024 * 1024 } // 15MB limit
-}).single('reportFile'); // 👈 Custom key matching 'reportFile' schema attribute
+}).fields([
+    { name: 'reportFile', maxCount: 1 }, // Smart report screen key
+    { name: 'report', maxCount: 1 }      // Direct upload screen key
+]);
 
 // ==========================================
 // 43. DOCTOR DIGITAL PRESCRIPTION PDF CONFIGURATION

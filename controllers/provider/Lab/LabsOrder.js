@@ -13,6 +13,8 @@ const { deleteFile } = require('../../../utils/fileHandler');
 const NoShowConfig = require('../../../models/NoShowConfig');
 const Driver = require('../../../models/Driver');
 const Lab = require('../../../models/Lab');
+const DriverNotification = require('../../../models/DriverNotification');
+
 
 
 // @desc    Get Lab Provider Dashboard Stats (Includes in-transit & delivered sample counters)
@@ -611,87 +613,93 @@ const getReportData = async (req, res) => {
 };
 
 
-// @desc    Upload Compiled Client-Side Smart Report PDF (Multi-Patient Safe)
+// @desc    Upload & Publish Lab Report PDF (Accepts reportFile or report fields)
 // @route   POST /provider/labs/upload-client-pdf/:orderId
-// @access  Private (Lab)
+// @access  Private (Lab Vendor)
 const uploadClientGeneratedPDF = async (req, res) => {
     try {
         const { orderId } = req.params;
         const { patientId } = req.body;
         const labId = req.user.id;
 
-        if (!req.file) {
-            return res.status(400).json({ success: false, message: "PDF reportFile is required." });
+        // Support both reportFile and report file fields
+        let uploadedFile = null;
+        if (req.files?.reportFile && req.files.reportFile[0]) {
+            uploadedFile = req.files.reportFile[0];
+        } else if (req.files?.report && req.files.report[0]) {
+            uploadedFile = req.files.report[0];
+        } else if (req.file) {
+            uploadedFile = req.file;
         }
 
-        const cleanPdfPath = req.file.path.replace(/\\/g, "/");
-
-        const booking = await LabBooking.findOne({ _id: orderId, labId });
-        if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking not found or unauthorized access." });
-        }
-
-        const targetPatientId = patientId ? String(patientId).trim() : (booking.patients[0]?.patientId || "Self");
-
-        const patientIndex = booking.patients.findIndex(p => String(p.patientId) === targetPatientId);
-        let targetPatientName = "Patient";
-
-        if (patientIndex > -1) {
-            booking.patients[patientIndex].medicalReport = cleanPdfPath;
-            targetPatientName = booking.patients[patientIndex].name;
-        }
-
-        if (!Array.isArray(booking.patientReports)) {
-            booking.patientReports = [];
-        }
-
-        const reportEntryIndex = booking.patientReports.findIndex(pr => String(pr.patientId) === targetPatientId);
-        if (reportEntryIndex > -1) {
-            booking.patientReports[reportEntryIndex].reportFile = cleanPdfPath;
-            booking.patientReports[reportEntryIndex].patientName = targetPatientName;
-        } else {
-            booking.patientReports.push({
-                patientId: targetPatientId,
-                patientName: targetPatientName,
-                reportFile: cleanPdfPath
+        if (!uploadedFile) {
+            return res.status(400).json({ 
+                success: false, 
+                message: "PDF report file is required (field name: 'reportFile' or 'report')." 
             });
         }
 
-        booking.reportFile = cleanPdfPath;
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = {
+            labId,
+            ...(isObjectId ? { _id: orderId } : { bookingId: String(orderId).trim() })
+        };
 
-        const totalPatientsCount = booking.patients.length;
-        const reportsCount = booking.patientReports.length;
+        const booking = await LabBooking.findOne(query);
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Booking record not found or access denied." });
+        }
 
-        if (reportsCount >= totalPatientsCount) {
-            booking.status = 'Completed';
-        } else {
-            booking.status = 'Report Generated';
+        const reportUrl = `/uploads/user_reports/${uploadedFile.filename}`;
+
+        // 1. Set root report file
+        booking.reportFile = reportUrl;
+        booking.status = 'Completed';
+
+        // 2. Set patient-specific report entry if patientId provided
+        if (patientId) {
+            if (!Array.isArray(booking.patientReports)) booking.patientReports = [];
+            const existingIdx = booking.patientReports.findIndex(p => String(p.patientId) === String(patientId));
+            if (existingIdx > -1) {
+                booking.patientReports[existingIdx].reportFile = reportUrl;
+            } else {
+                booking.patientReports.push({
+                    patientId: String(patientId),
+                    reportFile: reportUrl
+                });
+            }
         }
 
         await booking.save();
 
+        // 3. Dispatch Push Notification to Patient
         if (booking.userId) {
-            try {
-                await sendPushNotification(
-                    booking.userId,
-                    'user',
-                    "📄 Smart Report Compiled!",
-                    `Diagnostic Smart Report for ${targetPatientName} has been compiled and is ready to view.`,
-                    { bookingId: booking._id.toString(), type: 'lab_report_uploaded' }
-                );
-            } catch (e) {}
+            await sendPushNotification(
+                booking.userId,
+                'user',
+                "Lab Report Published! 🧪",
+                `Your diagnostic report for Order #${booking.bookingId} is ready. Tap to view or download.`,
+                {
+                    bookingId: String(booking.bookingId),
+                    type: 'lab_report_published',
+                    reportUrl: reportUrl
+                }
+            );
         }
 
         return res.status(200).json({
             success: true,
-            message: `Smart Report for ${targetPatientName} compiled successfully!`,
-            reportUrl: cleanPdfPath,
-            bookingStatus: booking.status,
-            patientReports: booking.patientReports
+            message: "Report published successfully. Patient has been notified.",
+            reportUrl: reportUrl,
+            data: {
+                _id: booking._id,
+                bookingId: booking.bookingId,
+                status: booking.status,
+                reportFile: booking.reportFile,
+                patientReports: booking.patientReports
+            }
         });
-
     } catch (error) {
-        console.error("Upload Client PDF Error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -1503,12 +1511,9 @@ const reassignDriverStaff = async (req, res) => {
 
 };
 
-// GET LIVE TRACKING DETAILS FOR MODAL POPUP
-// Endpoint: GET /provider/labs/booking-tracking/:orderId
-
-// @desc    Get Lab Booking Tracking Details for Provider Modal (9 Steps Lifecycle)
+// @desc    Get Collector Tracking Telemetry for Lab Vendor
 // @route   GET /provider/labs/booking-tracking/:orderId
-// @access  Private (Lab)
+// @access  Private (Lab Vendor)
 const getBookingTrackingDetails = async (req, res) => {
     try {
         const { orderId } = req.params;
@@ -1517,62 +1522,43 @@ const getBookingTrackingDetails = async (req, res) => {
         const isObjectId = mongoose.isValidObjectId(orderId);
         const query = {
             labId,
-            ...(isObjectId ? { _id: orderId } : { bookingId: orderId })
+            ...(isObjectId ? { _id: orderId } : { bookingId: String(orderId).trim() })
         };
 
         const booking = await LabBooking.findOne(query)
-            .populate('userId', 'name phone email profilePic')
-            .populate('phlebotomistId', 'name phone vehicleNumber status location profilePic')
+            .populate('phlebotomistId', 'name phone location status isOnline')
             .lean();
 
         if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking not found." });
+            return res.status(404).json({ success: false, message: "Order not found or access denied." });
         }
 
-        const statusHierarchy = {
-            'Confirmed': 1,
-            'Phlebotomist Assigned': 2,
-            'Arrived': 3,
-            'Sample Collected': 4,
-            'Sample on the way to lab': 5,
-            'Sample In-Transit': 5,
-            'Sample Delivered to Lab': 6,
-            'Sample Deposited': 6,
-            'Testing': 7,
-            'Report Generated': 8,
-            'Completed': 9
-        };
+        // Vendor is permitted to track driver across all active collection & transit stages
+        const vendorPermittedStages = ['Phlebotomist Assigned', 'Arrived', 'Sample Collected', 'Sample on the way to lab'];
+        const isTrackingAllowed = vendorPermittedStages.includes(booking.status) && Boolean(booking.phlebotomistId);
 
-        const currentStep = statusHierarchy[booking.status] || 1;
+        let liveLocation = null;
+        if (isTrackingAllowed && booking.phlebotomistId?.location) {
+            liveLocation = {
+                lat: Number(booking.phlebotomistId.location.lat || 0),
+                lng: Number(booking.phlebotomistId.location.lng || 0),
+                updatedAt: booking.phlebotomistId.updatedAt || new Date()
+            };
+        }
 
-        const steps = [
-            { title: "Order Confirmed", step: 1, key: "Confirmed" },
-            { title: "Phlebotomist Assigned", step: 2, key: "Phlebotomist Assigned" },
-            { title: "Arrived at Location", step: 3, key: "Arrived" },
-            { title: "Sample Collected", step: 4, key: "Sample Collected" },
-            { title: "Sample on the way to lab", step: 5, key: "Sample on the way to lab" },
-            { title: "Sample Delivered to Lab", step: 6, key: "Sample Delivered to Lab" },
-            { title: "Testing in Progress", step: 7, key: "Testing" },
-            { title: "Report Generated", step: 8, key: "Report Generated" },
-            { title: "Completed", step: 9, key: "Completed" }
-        ].map(s => ({
-            ...s,
-            isCompleted: currentStep >= s.step,
-            isCurrent: currentStep === s.step
-        }));
-
-        res.status(200).json({
+        return res.status(200).json({
             success: true,
-            data: {
-                ...booking,
-                currentStep,
-                totalSteps: 9,
-                lifecycleProgress: steps
-            }
+            trackingAllowed: isTrackingAllowed,
+            currentStage: booking.status,
+            collector: booking.phlebotomistId ? {
+                name: booking.phlebotomistId.name,
+                phone: booking.phlebotomistId.phone,
+                status: booking.phlebotomistId.status
+            } : null,
+            liveLocation: liveLocation
         });
     } catch (error) {
-        console.error("Get Booking Tracking Error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -1705,7 +1691,7 @@ const getPhlebotomistActiveDetail = async (req, res) => {
 };
 
 
-// @desc    Get Detailed Authoritative Booking for Lab Vendor (Excludes Patient OTPs)
+// @desc    Get Detailed Authoritative Booking for Lab Vendor (Strictly Excludes Patient OTP)
 // @route   GET /provider/labs/order-details/:orderId
 // @access  Private (Lab Vendor)
 const getLabOrderDetail = async (req, res) => {
@@ -1725,7 +1711,7 @@ const getLabOrderDetail = async (req, res) => {
 
         const booking = await LabBooking.findOne(query)
             .populate('userId', 'name phone email')
-            .populate('phlebotomistId', 'name phone vehicleNumber status isOnline')
+            .populate('phlebotomistId', 'name phone vehicleNumber status isOnline location')
             .populate('items.tests.testId', 'testName amount discountPrice sampleType')
             .populate('items.packages.packageId', 'packageName mrp offerPrice')
             .lean();
@@ -1750,6 +1736,7 @@ const getLabOrderDetail = async (req, res) => {
                 startedAt: booking.startedAt || null,
                 arrivedAt: booking.arrivedAt || null,
                 collectedAt: booking.collectedAt || null,
+                sampleTransitStartedAt: booking.sampleTransitStartedAt || null,
                 sampleDeliveredToLabAt: booking.sampleDeliveredToLabAt || null,
                 depositedAt: booking.depositedAt || booking.sampleDeliveredToLabAt || null,
                 labDepositName: booking.labDepositName || null,
@@ -1765,7 +1752,7 @@ const getLabOrderDetail = async (req, res) => {
                 items: booking.items,
                 billSummary: booking.billSummary,
 
-                // Reports published
+                // Reports data
                 reportFile: booking.reportFile || null,
                 reports: booking.patientReports || [],
 
@@ -1773,9 +1760,10 @@ const getLabOrderDetail = async (req, res) => {
                     _id: booking.phlebotomistId._id,
                     name: booking.phlebotomistId.name,
                     phone: booking.phlebotomistId.phone,
-                    vehicleNumber: booking.phlebotomistId.vehicleNumber
+                    vehicleNumber: booking.phlebotomistId.vehicleNumber,
+                    status: booking.phlebotomistId.status
                 } : null
-                // Note: Patient OTP is strictly excluded here for security
+                // Note: Patient collection OTP is strictly excluded here
             }
         });
     } catch (error) {

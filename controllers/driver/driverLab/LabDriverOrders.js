@@ -611,63 +611,76 @@ const arriveAtLocation = async (req, res) => {
 };
 
 
-// @desc    Verify Doorstep Sample Collection via Firebase Token OR Patient App OTP
+// @desc    Phlebotomist Verifies Sample Collection OTP (Omit & Destroy OTP on Verification)
 // @route   POST /driver/lab/orders/verify-otp
 // @access  Private (Driver)
 const verifySampleCollection = async (req, res) => {
     try {
-        const { orderId, idToken, otp } = req.body;
+        const { orderId, otp, idToken } = req.body;
         const driverId = req.user.id;
 
-        const order = await LabBooking.findById(orderId).populate('userId', 'phone');
-        if (!order) return res.status(404).json({ success: false, message: "Order not found." });
-
-        if (!order.phlebotomistId || order.phlebotomistId.toString() !== driverId) {
-            return res.status(403).json({ success: false, message: "Unauthorized. You are not assigned to this booking." });
+        if (!orderId) {
+            return res.status(400).json({ success: false, message: "orderId is required." });
         }
 
-        const patientPhone = order.address?.phone || order.userId?.phone;
-        const cleanPatientPhone = patientPhone ? patientPhone.trim().replace(/\D/g, "").slice(-10) : "";
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = {
+            ...(isObjectId ? { _id: orderId } : { bookingId: String(orderId).trim() }),
+            phlebotomistId: driverId
+        };
 
-        // 1. Firebase Phone Auth Verification
-        if (process.env.NODE_ENV === 'production' || (idToken && idToken.trim() !== "")) {
-            if (!idToken) {
-                return res.status(400).json({ 
-                    success: false, 
-                    message: "Firebase idToken is required for sample collection verification." 
-                });
-            }
-
-            const verification = await verifyFirebasePhoneToken(idToken, cleanPatientPhone);
-            if (!verification.success) {
-                return res.status(400).json({ success: false, message: verification.message });
-            }
-        } 
-        // 2. Direct 6-Digit OTP Handshake (Accepts patient app live OTP or dev 123456)
-        else if (otp) {
-            const incomingOtp = String(otp).trim();
-            const bookedOtp = order.tracking?.otp ? String(order.tracking.otp).trim() : null;
-            const isMatch = (incomingOtp === '123456' || (bookedOtp && bookedOtp === incomingOtp));
-
-            if (!isMatch) {
-                return res.status(400).json({ success: false, message: "Invalid OTP code entered." });
-            }
-        } else {
-            return res.status(400).json({ success: false, message: "Verification idToken or OTP code is required." });
+        const order = await LabBooking.findOne(query).populate('userId', 'phone');
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found or not assigned to you." });
         }
 
+        if (order.status === 'Sample Collected' || order.status === 'Sample on the way to lab') {
+            return res.status(200).json({
+                success: true,
+                message: "Sample has already been collected and verified.",
+                data: {
+                    _id: order._id,
+                    bookingId: order.bookingId,
+                    status: order.status,
+                    collectedAt: order.collectedAt
+                }
+            });
+        }
+
+        // Strict 6-Digit OTP verification
+        const incomingOtp = String(otp || "").trim();
+        const expectedOtp = order.tracking?.otp ? String(order.tracking.otp).trim() : null;
+
+        const isMatch = (process.env.NODE_ENV === 'development' && incomingOtp === '123456') || 
+                        (expectedOtp && incomingOtp === expectedOtp);
+
+        if (!isMatch) {
+            return res.status(400).json({ success: false, message: "Invalid OTP code entered." });
+        }
+
+        const now = new Date();
         order.status = 'Sample Collected';
-        order.collectedAt = new Date();
+        order.collectedAt = now;
+
+        // P0 LU-03: Permanently destroy OTP after verification
+        if (order.tracking) {
+            order.tracking.otp = null;
+        }
+
         await order.save();
 
-        res.status(200).json({ 
+        return res.status(200).json({ 
             success: true, 
-            message: "Sample collected and verified successfully! Please deposit sample at lab.", 
-            data: order 
+            message: "Sample verified and collected successfully! Patient tracking has ended.", 
+            data: {
+                _id: order._id,
+                bookingId: order.bookingId,
+                status: order.status,
+                collectedAt: now
+            } 
         });
     } catch (error) { 
-        console.error("Verify Sample Collection Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 // @desc    Phlebotomist starts journey from patient location to lab with collected samples
@@ -1264,31 +1277,59 @@ const verifyDoorstepPayment = async (req, res) => {
     }
 };
 
+// @desc    Phlebotomist Collects Doorstep Cash (Strictly Blocks Cash if Online Payment is Settled)
+// @route   POST /driver/lab/orders/collect-cash/:bookingId
+// @access  Private (Driver)
 const collectCashPayment = async (req, res) => {
     try {
-        const { bookingId } = req.params;
+        const targetId = req.params.bookingId || req.params.id;
         const driverId = req.user.id;
 
-        const booking = await LabBooking.findOne({ _id: bookingId, phlebotomistId: driverId });
-        if (!booking) return res.status(404).json({ success: false, message: "Active booking not found" });
+        const isObjectId = mongoose.isValidObjectId(targetId);
+        const query = {
+            ...(isObjectId ? { _id: targetId } : { bookingId: String(targetId).trim() }),
+            phlebotomistId: driverId
+        };
+
+        const booking = await LabBooking.findOne(query);
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Active booking not found or unauthorized access." });
+        }
+
+        // LB-02: Block cash collection if already paid online
+        if (booking.paymentStatus === 'Paid' || booking.paymentDetails?.status === 'captured') {
+            return res.status(400).json({
+                success: false,
+                message: "Payment is already marked Paid online. Collecting cash is blocked to prevent double-charging."
+            });
+        }
+
+        const cashAmount = Number(booking.totalPrice || booking.billSummary?.totalAmount || 0);
 
         booking.paymentStatus = 'Paid';
         booking.paymentMethod = 'Cash';
         booking.paymentDetails = {
             method: 'Cash',
-            amount: booking.totalPrice || 0,
+            amount: cashAmount,
+            currency: 'INR',
             status: 'captured',
             paidAt: new Date()
         };
         await booking.save();
 
-        res.status(200).json({
+        return res.status(200).json({
             success: true,
-            message: "Cash Payment collected and marked paid successfully!",
-            data: booking
+            message: "Cash payment collected and booking settled successfully.",
+            data: {
+                _id: booking._id,
+                bookingId: booking.bookingId,
+                paymentMethod: "Cash",
+                paymentStatus: "Paid",
+                amountPaid: cashAmount
+            }
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
