@@ -183,12 +183,12 @@ const registerProvider = async (req, res) => {
 
 
 // ==========================================
-// 2. LOGIN PROVIDER (Flow-Based Logic)
+// 2. LOGIN PROVIDER (Flow-Based Logic + Optional FCM Rotation)
 // endpoint: POST /api/auth/provider/login
 // ==========================================
 const loginProvider = async (req, res) => {
     try {
-        const { email, phone, password, category } = req.body;
+        const { email, phone, password, category, fcmToken } = req.body;
         
         const Model = getModelByCategory(category);
         if (!Model) return res.status(400).json({ message: "Specify category (Lab/Pharmacy/Nurse)" });
@@ -200,7 +200,7 @@ const loginProvider = async (req, res) => {
             return res.status(400).json({ message: 'Invalid Credentials' });
         }
 
-        // 🚨 SECURITY LOCK: Block login if Provider is inactive/disabled by Admin
+        // Security Lock: Block login if Provider is inactive/disabled by Admin
         if (provider.isActive === false) {
             return res.status(403).json({ 
                 success: false, 
@@ -258,9 +258,26 @@ const loginProvider = async (req, res) => {
             } catch (err) { token = null; }
         }
 
+        const updatePayload = {};
         if (!token) {
             token = generateToken(provider._id, category);
-            await Model.findByIdAndUpdate(provider._id, { $set: { token: token } });
+            updatePayload.token = token;
+        }
+
+        // Unbind device FCM token from all prior provider accounts before assigning to current account
+        if (fcmToken && String(fcmToken).trim() !== "") {
+            const cleanFcmToken = String(fcmToken).trim();
+            await Promise.all([
+                Lab.updateMany({ fcmToken: cleanFcmToken, _id: { $ne: provider._id } }, { $set: { fcmToken: null } }),
+                Pharmacy.updateMany({ fcmToken: cleanFcmToken, _id: { $ne: provider._id } }, { $set: { fcmToken: null } }),
+                Nurse.updateMany({ fcmToken: cleanFcmToken, _id: { $ne: provider._id } }, { $set: { fcmToken: null } })
+            ]);
+            updatePayload.fcmToken = cleanFcmToken;
+            provider.fcmToken = cleanFcmToken;
+        }
+
+        if (Object.keys(updatePayload).length > 0) {
+            await Model.findByIdAndUpdate(provider._id, { $set: updatePayload });
         }
 
         provider.password = undefined;
@@ -274,6 +291,160 @@ const loginProvider = async (req, res) => {
 
     } catch (error) {
         res.status(500).json({ message: error.message });
+    }
+};
+
+// @desc    Update Lab/Pharmacy/Nurse Vendor FCM Device Token (Unbinds across all provider models on account switch)
+// @route   PATCH /api/auth/provider/fcm-token
+// @access  Private (Provider)
+const updateProviderFcmToken = async (req, res) => {
+    try {
+        const { fcmToken } = req.body;
+        const providerId = req.user.id;
+        const role = req.user.role; // 'Lab', 'Pharmacy', or 'Nurse'
+
+        if (!fcmToken || String(fcmToken).trim() === "") {
+            return res.status(400).json({ success: false, message: "fcmToken is required." });
+        }
+
+        const cleanToken = String(fcmToken).trim();
+        const Model = getModelByCategory(role);
+        if (!Model) {
+            return res.status(400).json({ success: false, message: "Invalid Provider Role" });
+        }
+
+        // Unbind device FCM token from all other Lab, Pharmacy, and Nurse accounts to prevent cross-account push leaks
+        await Promise.all([
+            Lab.updateMany({ fcmToken: cleanToken, _id: { $ne: providerId } }, { $set: { fcmToken: null } }),
+            Pharmacy.updateMany({ fcmToken: cleanToken, _id: { $ne: providerId } }, { $set: { fcmToken: null } }),
+            Nurse.updateMany({ fcmToken: cleanToken, _id: { $ne: providerId } }, { $set: { fcmToken: null } })
+        ]);
+
+        await Model.findByIdAndUpdate(providerId, { 
+            $set: { fcmToken: cleanToken } 
+        });
+
+        return res.status(200).json({ 
+            success: true, 
+            message: "Provider FCM Token registered successfully.",
+            vendorType: role
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// @desc    Vendor Device Logout (Clears auth token and fcmToken to stop push alerts immediately)
+// @route   POST /api/auth/provider/logout
+// @access  Private (Provider)
+const logoutProvider = async (req, res) => {
+    try {
+        const providerId = req.user.id;
+        const role = req.user.role; // 'Lab', 'Pharmacy', or 'Nurse'
+
+        const Model = getModelByCategory(role);
+        if (!Model) {
+            return res.status(400).json({ success: false, message: "Invalid Provider Role" });
+        }
+
+        await Model.findByIdAndUpdate(providerId, {
+            $set: {
+                token: null,
+                fcmToken: null,
+                isOnline: false
+            }
+        });
+
+        return res.status(200).json({
+            success: true,
+            message: "Provider logged out successfully. Device notifications unbound."
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// @desc    Get Vendor Notification Inbox (Paginated)
+// @route   GET /api/auth/provider/notifications
+// @access  Private (Provider)
+const getProviderNotifications = async (req, res) => {
+    try {
+        const vendorId = req.user.id;
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const limit = Math.max(1, Math.min(50, parseInt(req.query.limit) || 20));
+        const skip = (page - 1) * limit;
+
+        const [notifications, total, unreadCount] = await Promise.all([
+            VendorNotification.find({ vendorId })
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+            VendorNotification.countDocuments({ vendorId }),
+            VendorNotification.countDocuments({ vendorId, isRead: false })
+        ]);
+
+        return res.status(200).json({
+            success: true,
+            unreadCount,
+            count: notifications.length,
+            totalRecords: total,
+            totalPages: Math.ceil(total / limit),
+            currentPage: page,
+            data: notifications
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// @desc    Mark Single Vendor Notification as Read
+// @route   PATCH /api/auth/provider/notifications/read/:id
+// @access  Private (Provider)
+const markProviderNotificationRead = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const vendorId = req.user.id;
+
+        const updated = await VendorNotification.findOneAndUpdate(
+            { _id: id, vendorId },
+            { $set: { isRead: true } },
+            { new: true }
+        );
+
+        if (!updated) {
+            return res.status(404).json({ success: false, message: "Notification not found." });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Notification marked as read.",
+            data: updated
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// @desc    Mark All Vendor Notifications as Read
+// @route   PATCH /api/auth/provider/notifications/mark-all-read
+// @access  Private (Provider)
+const markAllProviderNotificationsRead = async (req, res) => {
+    try {
+        const vendorId = req.user.id;
+
+        const result = await VendorNotification.updateMany(
+            { vendorId, isRead: false },
+            { $set: { isRead: true } }
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "All notifications marked as read.",
+            modifiedCount: result.modifiedCount || 0
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -636,36 +807,36 @@ const getProviderProfile = async (req, res) => {
 // @desc    Update Lab/Pharmacy/Nurse Vendor FCM Device Token
 // @route   PATCH /provider/fcm-token
 // @access  Private (Provider)
-const updateProviderFcmToken = async (req, res) => {
-    try {
-        const { fcmToken } = req.body;
-        const providerId = req.user.id;
-        const role = req.user.role; // 'Lab', 'Pharmacy', or 'Nurse'
+// const updateProviderFcmToken = async (req, res) => {
+//     try {
+//         const { fcmToken } = req.body;
+//         const providerId = req.user.id;
+//         const role = req.user.role; // 'Lab', 'Pharmacy', or 'Nurse'
 
-        if (!fcmToken || String(fcmToken).trim() === "") {
-            return res.status(400).json({ success: false, message: "fcmToken is required." });
-        }
+//         if (!fcmToken || String(fcmToken).trim() === "") {
+//             return res.status(400).json({ success: false, message: "fcmToken is required." });
+//         }
 
-        const Model = role === 'Pharmacy' ? Pharmacy : (role === 'Nurse' ? Nurse : Lab);
+//         const Model = role === 'Pharmacy' ? Pharmacy : (role === 'Nurse' ? Nurse : Lab);
 
-        // Unbind duplicate device bindings across providers
-        await Model.updateMany(
-            { fcmToken: String(fcmToken).trim(), _id: { $ne: providerId } },
-            { $set: { fcmToken: null } }
-        );
+//         // Unbind duplicate device bindings across providers
+//         await Model.updateMany(
+//             { fcmToken: String(fcmToken).trim(), _id: { $ne: providerId } },
+//             { $set: { fcmToken: null } }
+//         );
 
-        await Model.findByIdAndUpdate(providerId, { 
-            $set: { fcmToken: String(fcmToken).trim() } 
-        });
+//         await Model.findByIdAndUpdate(providerId, { 
+//             $set: { fcmToken: String(fcmToken).trim() } 
+//         });
 
-        return res.status(200).json({ 
-            success: true, 
-            message: "Provider FCM Token registered successfully." 
-        });
-    } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
-    }
-};
+//         return res.status(200).json({ 
+//             success: true, 
+//             message: "Provider FCM Token registered successfully." 
+//         });
+//     } catch (error) {
+//         return res.status(500).json({ success: false, message: error.message });
+//     }
+// };
 
 module.exports = { 
     registerProvider, checkProviderExists,
@@ -676,5 +847,6 @@ module.exports = {
     forgotPasswordProvider, 
     resetPasswordProvider, 
     getProviderProfile ,
-    updateProviderFcmToken
+    updateProviderFcmToken,
+    logoutProvider, getProviderNotifications, markProviderNotificationRead, markAllProviderNotificationsRead
 };

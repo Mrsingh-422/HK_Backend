@@ -7,7 +7,9 @@ const {
     loginProvider, toggleProviderOnlineStatus,
     uploadLabDocs, uploadPharmacyDocs, uploadNurseDocs,
     forgotPasswordProvider, resetPasswordProvider ,getProviderProfile,
-    updateProviderFcmToken
+    updateProviderFcmToken,
+
+    logoutProvider, getProviderNotifications, markProviderNotificationRead, markAllProviderNotificationsRead
 } = require('../../controllers/provider/authProvider.js');
 
 // Base route: /api/auth/provider
@@ -36,6 +38,11 @@ router.put('/upload-docs/nurse', protect('nurse'), nurseDocUploads, uploadNurseD
 router.get('/profile', protect('provider'), getProviderProfile);
 
 router.patch('/fcm-token', protect('provider'), updateProviderFcmToken);
+
+router.post('/logout', protect('provider'), logoutProvider);
+router.get('/notifications', protect('provider'), getProviderNotifications);
+router.patch('/notifications/read/:id', protect('provider'), markProviderNotificationRead);
+router.patch('/notifications/mark-all-read', protect('provider'), markAllProviderNotificationsRead);
 
 
 module.exports = router;

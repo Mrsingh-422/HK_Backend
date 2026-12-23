@@ -15,8 +15,9 @@ const Driver = require('../models/Driver'); // 👈 Imported Driver Model
 const UserNotification = require('../models/UserNotification'); // 👈 Imported UserNotification Model
 const DriverNotification = require('../models/DriverNotification');
 const { getMessaging } = require('firebase-admin/messaging'); // 👈 Modular import
+const VendorNotification = require('../models/VendorNotification');
 
-// @desc    Dispatches FCM push notification & persists UserNotification + DriverNotification in MongoDB
+// @desc    Dispatches FCM push notification & persists UserNotification, DriverNotification, and VendorNotification in MongoDB
 const sendPushNotification = async (targetId, targetType, title, body, data = {}) => {
     try {
         if (!targetId || !targetType) return;
@@ -53,6 +54,23 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             }
         }
 
+        // 3. Save in MongoDB VendorNotification inbox if recipient is Lab, Pharmacy, or Nurse
+        if (['lab', 'pharmacy', 'nurse'].includes(targetType)) {
+            try {
+                const vendorModelMap = { lab: 'Lab', pharmacy: 'Pharmacy', nurse: 'Nurse' };
+                await VendorNotification.create({
+                    vendorId: cleanTargetId,
+                    vendorModel: vendorModelMap[targetType],
+                    title: String(title),
+                    message: String(body),
+                    type: data.type || 'GENERAL',
+                    data: data || {}
+                });
+            } catch (dbVendorErr) {
+                console.error("Error saving VendorNotification:", dbVendorErr.message);
+            }
+        }
+
         let recipient;
         switch (targetType) {
             case 'user': recipient = await User.findById(cleanTargetId).select('fcmToken'); break;
@@ -80,22 +98,21 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             let channelId = "high_importance_channel";
             let soundName = "default";
 
-            // NR-05 & Pharmacy driver channels
+            // Driver specific notification channels
             if (targetType === 'driver') {
-    if (recipient?.vendorType === 'Pharmacy') {
-        channelId = "pharmacy_incoming_orders_v1";
-        soundName = "pharmacy_order_alert";
-    } else if (recipient?.vendorType === 'Nurse') {
-        channelId = "nurse_incoming_visits_v1";
-        soundName = "pharmacy_order_alert";
-    } else if (recipient?.vendorType === 'Lab') {
-        channelId = "lab_incoming_orders_v1";
-        soundName = "pharmacy_order_alert";
-    }
-}
+                if (recipient?.vendorType === 'Pharmacy') {
+                    channelId = "pharmacy_incoming_orders_v1";
+                    soundName = "pharmacy_order_alert";
+                } else if (recipient?.vendorType === 'Nurse') {
+                    channelId = "nurse_incoming_visits_v1";
+                    soundName = "pharmacy_order_alert";
+                } else if (recipient?.vendorType === 'Lab') {
+                    channelId = "lab_incoming_orders_v1";
+                    soundName = "pharmacy_order_alert";
+                }
+            }
 
-
-            // NR-05 Privacy Rule: Ensure NO patient PII in notification payload
+            // NR-05 Privacy Rule: Ensure NO patient PII in Nurse Driver notification payload
             const safeTitle = (targetType === 'driver' && recipient?.vendorType === 'Nurse')
                 ? "New Patient Visit Assigned" 
                 : String(title);
@@ -137,6 +154,12 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
         if (error.code === 'messaging/registration-token-not-registered' || error.code === 'messaging/invalid-registration-token') {
             if (targetType === 'driver') {
                 await Driver.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
+            } else if (targetType === 'lab') {
+                await Lab.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
+            } else if (targetType === 'pharmacy') {
+                await Pharmacy.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
+            } else if (targetType === 'nurse') {
+                await Nurse.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
             }
         } else {
             console.error("FCM Push Error:", error.message);

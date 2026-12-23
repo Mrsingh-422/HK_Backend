@@ -51,7 +51,7 @@ router.patch('/assign-staff/:orderId', protect('provider'), assignStaff);
 router.patch('/update-progress/:orderId', protect('provider'), updateProgressStatus);
  
 // Upload report PDF
-router.post('/upload-report/:orderId', protect('provider'), labDocUploads, uploadReport);
+router.post('/upload-report/:orderId', protect('provider'), labReportUpload, uploadReport);
 
 // 🚨 NEW REAL-TIME SMART REPORT HANDSHAKE ENDPOINTS
 router.get('/report-templates', protect('provider'), getReportTemplates);
