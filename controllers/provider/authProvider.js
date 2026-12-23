@@ -633,6 +633,40 @@ const getProviderProfile = async (req, res) => {
     }
 };
 
+// @desc    Update Lab/Pharmacy/Nurse Vendor FCM Device Token
+// @route   PATCH /provider/fcm-token
+// @access  Private (Provider)
+const updateProviderFcmToken = async (req, res) => {
+    try {
+        const { fcmToken } = req.body;
+        const providerId = req.user.id;
+        const role = req.user.role; // 'Lab', 'Pharmacy', or 'Nurse'
+
+        if (!fcmToken || String(fcmToken).trim() === "") {
+            return res.status(400).json({ success: false, message: "fcmToken is required." });
+        }
+
+        const Model = role === 'Pharmacy' ? Pharmacy : (role === 'Nurse' ? Nurse : Lab);
+
+        // Unbind duplicate device bindings across providers
+        await Model.updateMany(
+            { fcmToken: String(fcmToken).trim(), _id: { $ne: providerId } },
+            { $set: { fcmToken: null } }
+        );
+
+        await Model.findByIdAndUpdate(providerId, { 
+            $set: { fcmToken: String(fcmToken).trim() } 
+        });
+
+        return res.status(200).json({ 
+            success: true, 
+            message: "Provider FCM Token registered successfully." 
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 module.exports = { 
     registerProvider, checkProviderExists,
     loginProvider, toggleProviderOnlineStatus,
@@ -641,5 +675,6 @@ module.exports = {
     uploadNurseDocs,
     forgotPasswordProvider, 
     resetPasswordProvider, 
-    getProviderProfile 
+    getProviderProfile ,
+    updateProviderFcmToken
 };

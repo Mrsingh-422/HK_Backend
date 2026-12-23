@@ -11,6 +11,8 @@ const mongoose = require('mongoose');
 const { sendPushNotification } = require('../../../utils/notification'); 
 const { deleteFile } = require('../../../utils/fileHandler');
 const NoShowConfig = require('../../../models/NoShowConfig');
+const Driver = require('../../../models/Driver');
+const Lab = require('../../../models/Lab');
 
 
 // @desc    Get Lab Provider Dashboard Stats (Includes in-transit & delivered sample counters)
@@ -224,91 +226,91 @@ const assignStaff = async (req, res) => {
     }
 };
 
-// @desc    Lab Provider updates test progress status ('Sample Delivered to Lab', 'Testing', 'Report Generated')
+// @desc    Lab Vendor Updates Testing Status (Acknowledge Receipt or Reject Sample)
 // @route   PATCH /provider/labs/update-progress/:orderId
-// @access  Private (Lab)
+// @access  Private (Lab Vendor)
 const updateProgressStatus = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { status } = req.body;
+        const { status, remarks } = req.body;
         const labId = req.user.id;
 
-        const validStatuses = [
-            'Sample on the way to lab',
-            'Sample Delivered to Lab',
+        const allowedTransitions = [
+            'Sample Received At Lab',
             'Sample Deposited',
             'Testing',
+            'Recollection Required',
+            'Sample Rejected',
             'Report Generated',
             'Completed'
         ];
 
-        if (!status || !validStatuses.includes(status)) {
+        if (!status || !allowedTransitions.includes(status)) {
             return res.status(400).json({ 
                 success: false, 
-                message: `Invalid status. Allowed values: ${validStatuses.join(', ')}` 
+                message: `Invalid status. Allowed transitions: ${allowedTransitions.join(', ')}` 
             });
         }
 
-        const isObjectId = mongoose.Types.ObjectId.isValid(orderId);
+        const isObjectId = mongoose.isValidObjectId(orderId);
         const query = {
             labId,
-            ...(isObjectId ? { _id: orderId } : { bookingId: orderId })
+            ...(isObjectId ? { _id: orderId } : { bookingId: String(orderId).trim() })
         };
 
-        const booking = await LabBooking.findOne(query).populate('userId', 'name phone fcmToken');
+        const booking = await LabBooking.findOne(query);
         if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking not found or unauthorized." });
+            return res.status(404).json({ success: false, message: "Booking not found or unauthorized access." });
+        }
+
+        // Block testing or report generation if sample was rejected
+        if (booking.status === 'Sample Rejected' && status !== 'Recollection Required') {
+            return res.status(400).json({ 
+                success: false, 
+                message: "This sample was rejected. Request recollection before testing." 
+            });
         }
 
         booking.status = status;
-        if (status === 'Sample Delivered to Lab') {
-            booking.sampleDeliveredToLabAt = new Date();
+        if (remarks) booking.cancelReason = remarks;
+
+        if (status === 'Sample Received At Lab' || status === 'Sample Deposited') {
+            booking.depositedAt = booking.depositedAt || new Date();
         }
+
         await booking.save();
 
-        const labName = req.user?.name || "Diagnostic Lab";
-
-        // Patient Notification
+        // Notify Customer if sample rejected or testing started
         if (booking.userId) {
-            try {
-                let title = `🔬 Lab Testing Update: ${booking.bookingId}`;
-                let message = `Your sample status is now: ${status}`;
+            const pushTitle = status === 'Recollection Required' 
+                ? "Sample Recollection Required" 
+                : (status === 'Testing' ? "Testing In Progress" : "Lab Update");
+            
+            const pushBody = status === 'Recollection Required'
+                ? `Sample for #${booking.bookingId} was insufficient or hemolyzed. A new sample will be collected.`
+                : `Your diagnostic sample for #${booking.bookingId} is now at '${status}'.`;
 
-                if (status === 'Testing') {
-                    title = `🧪 Testing in Progress: ${booking.bookingId}`;
-                    message = `${labName} has started processing and analyzing your test samples.`;
-                } else if (status === 'Report Generated') {
-                    title = `📄 Report Ready: ${booking.bookingId}`;
-                    message = `Diagnostic findings for ${booking.bookingId} have been recorded. Final report uploading shortly.`;
-                }
-
-                await sendPushNotification(
-                    booking.userId._id,
-                    'user',
-                    title,
-                    message,
-                    {
-                        type: 'LAB_PROGRESS_UPDATE',
-                        serviceType: 'Lab',
-                        bookingId: String(booking.bookingId),
-                        status: String(status),
-                        click_action: 'FLUTTER_NOTIFICATION_CLICK'
-                    }
-                );
-            } catch (e) {
-                console.error("Lab Progress Push Error:", e.message);
-            }
+            await sendPushNotification(
+                booking.userId,
+                'user',
+                pushTitle,
+                pushBody,
+                { bookingId: String(booking.bookingId), type: 'lab_progress_update', status }
+            );
         }
 
-        res.status(200).json({ 
-            success: true, 
-            message: `Booking progress updated to '${status}'.`, 
-            data: booking 
+        return res.status(200).json({
+            success: true,
+            message: `Booking status updated to '${status}'.`,
+            data: {
+                _id: booking._id,
+                bookingId: booking.bookingId,
+                status: booking.status,
+                depositedAt: booking.depositedAt
+            }
         });
-
     } catch (error) {
-        console.error("Update Progress Status Error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -1703,6 +1705,84 @@ const getPhlebotomistActiveDetail = async (req, res) => {
 };
 
 
+// @desc    Get Detailed Authoritative Booking for Lab Vendor (Excludes Patient OTPs)
+// @route   GET /provider/labs/order-details/:orderId
+// @access  Private (Lab Vendor)
+const getLabOrderDetail = async (req, res) => {
+    try {
+        const { orderId } = req.params;
+        const labId = req.user.id;
+
+        if (!orderId) {
+            return res.status(400).json({ success: false, message: "orderId parameter is required." });
+        }
+
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = {
+            labId,
+            ...(isObjectId ? { _id: orderId } : { bookingId: String(orderId).trim() })
+        };
+
+        const booking = await LabBooking.findOne(query)
+            .populate('userId', 'name phone email')
+            .populate('phlebotomistId', 'name phone vehicleNumber status isOnline')
+            .populate('items.tests.testId', 'testName amount discountPrice sampleType')
+            .populate('items.packages.packageId', 'packageName mrp offerPrice')
+            .lean();
+
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Order not found or access denied." });
+        }
+
+        const isPaid = booking.paymentStatus === 'Paid' || booking.paymentStatus === 'Done';
+        const total = Number(booking.totalPrice || booking.billSummary?.totalAmount || 0);
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                _id: booking._id,
+                bookingId: booking.bookingId,
+                status: booking.status,
+                collectionType: booking.collectionType,
+                driverAccepted: Boolean(booking.phlebotomistId && booking.status !== 'Confirmed'),
+                acceptedAt: booking.startedAt || null,
+                assignedAt: booking.createdAt,
+                startedAt: booking.startedAt || null,
+                arrivedAt: booking.arrivedAt || null,
+                collectedAt: booking.collectedAt || null,
+                sampleDeliveredToLabAt: booking.sampleDeliveredToLabAt || null,
+                depositedAt: booking.depositedAt || booking.sampleDeliveredToLabAt || null,
+                labDepositName: booking.labDepositName || null,
+
+                paymentStatus: booking.paymentStatus,
+                paymentMethod: booking.paymentMethod,
+                isPaid,
+                totalAmount: total,
+                outstandingAmountDue: isPaid ? 0 : total,
+
+                address: booking.address,
+                patients: booking.patients || [],
+                items: booking.items,
+                billSummary: booking.billSummary,
+
+                // Reports published
+                reportFile: booking.reportFile || null,
+                reports: booking.patientReports || [],
+
+                phlebotomist: booking.phlebotomistId ? {
+                    _id: booking.phlebotomistId._id,
+                    name: booking.phlebotomistId.name,
+                    phone: booking.phlebotomistId.phone,
+                    vehicleNumber: booking.phlebotomistId.vehicleNumber
+                } : null
+                // Note: Patient OTP is strictly excluded here for security
+            }
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 
 
 module.exports = { 
@@ -1734,7 +1814,8 @@ module.exports = {
     reassignDriverStaff   ,
     getBookingTrackingDetails,
     getPhlebotomistActiveDetail,
-    labWalkInNoShow
+    labWalkInNoShow,
+    getLabOrderDetail
     
  
 };

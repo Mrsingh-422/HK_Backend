@@ -6,7 +6,8 @@ const {
     registerProvider, checkProviderExists,
     loginProvider, toggleProviderOnlineStatus,
     uploadLabDocs, uploadPharmacyDocs, uploadNurseDocs,
-    forgotPasswordProvider, resetPasswordProvider ,getProviderProfile
+    forgotPasswordProvider, resetPasswordProvider ,getProviderProfile,
+    updateProviderFcmToken
 } = require('../../controllers/provider/authProvider.js');
 
 // Base route: /api/auth/provider
@@ -34,6 +35,7 @@ router.put('/upload-docs/nurse', protect('nurse'), nurseDocUploads, uploadNurseD
 // 4. Get Profile (For Dashboard)
 router.get('/profile', protect('provider'), getProviderProfile);
 
+router.patch('/fcm-token', protect('provider'), updateProviderFcmToken);
 
 
 module.exports = router;

@@ -799,89 +799,29 @@ const getLabs = async (req, res) => {
         res.status(500).json({ message: error.message }); 
     }
 };
-// 1. GET LAB PROFILE (Sirf Lab ki basic info)
+// @desc    Get Lab Details by ID (Clean 400 on Malformed ObjectId)
+// @route   GET /user/labs/details/:id
+// @access  Public
 const getLabDetails = async (req, res) => {
     try {
         const { id } = req.params;
 
-        const lab = await Lab.findById(id)
-            .select('name country state city address profileImage rating totalReviews isHomeCollectionAvailable isRapidServiceAvailable isInsuranceAccepted acceptedInsurances about location documents.labImages is24x7 isActive isOnline')
-            .lean();
-        
-        // 🚨 CRITICAL CHECK: Block access if lab is inactive by Admin
-        if (!lab || lab.isActive === false) {
-            return res.status(404).json({ success: false, message: "Lab profile is inactive or not found." });
+        // LU-06: Prevent Mongoose CastError 500 on invalid ObjectId
+        if (!id || !mongoose.isValidObjectId(id)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: "Invalid Lab ID format. Must be a 24-character hexadecimal string." 
+            });
         }
 
-        const config = await Availability.findOne({ vendorId: id });
-        
-        let openStatus = "Closed";
-        let timingLabel = "Timings not set";
-        let nextSlot = null;
-
-        if (config) {
-            const now = moment();
-            timingLabel = `Open ${config.startTime} - ${config.endTime}`;
-
-            const isOffDay = config.offDays.includes(now.format('dddd'));
-            const startTime = moment(config.startTime, "HH:mm");
-            const endTime = moment(config.endTime, "HH:mm");
-            
-            if (!isOffDay && now.isBetween(startTime, endTime)) {
-                openStatus = "Open Now";
-            }
-
-            const allSlots = generateTimeSlots(config);
-            
-            const bookedCounts = await LabBooking.aggregate([
-                { $match: { labId: lab._id, appointmentDate: new Date(now.startOf('day')), status: { $ne: 'Cancelled' } } },
-                { $group: { _id: "$appointmentTime", count: { $sum: 1 } } }
-            ]);
-
-            for (let slot of allSlots) {
-                const slotTime = moment(slot.time, "hh:mm A");
-                if (slotTime.isAfter(now)) {
-                    const booking = bookedCounts.find(b => b._id === slot.time);
-                    const isFull = config.maxClientsPerSlot !== 0 && (booking ? booking.count : 0) >= config.maxClientsPerSlot;
-                    
-                    if (!isFull) {
-                        nextSlot = {
-                            date: "Today",
-                            time: slot.time
-                        };
-                        break;
-                    }
-                }
-            }
-
-            if (!nextSlot) {
-                nextSlot = {
-                    date: "Tomorrow",
-                    time: allSlots[0]?.time || "N/A"
-                };
-            }
+        const lab = await Lab.findById(id).select('-password -token').lean();
+        if (!lab) {
+            return res.status(404).json({ success: false, message: "Laboratory not found." });
         }
 
-        const recentReviews = await Review.find({ targetId: id, targetType: 'Lab' })
-            .select('userName rating comment createdAt')
-            .sort({ createdAt: -1 })
-            .limit(3)
-            .lean();
-
-        res.json({ 
-            success: true, 
-            data: {
-                ...lab,
-                openStatus,           
-                timingLabel,          
-                gallery: lab.documents?.labImages || [], 
-                nextAvailableSlot: nextSlot, 
-                recentReviews,
-                isOnline: lab.isOnline ?? true // Sends online status to UI
-            } 
-        });
-    } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        return res.status(200).json({ success: true, data: lab });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -1806,7 +1746,7 @@ const getMyBookings = async (req, res) => {
     }
 };
 
-// @desc    Get Lab Booking Full Tracking & Multi-Patient Reports for Patient App
+// @desc    Get Lab Booking Tracking Details for Customer (Hides Driver GPS once Sample is Collected)
 // @route   GET /user/labs/details/:id/track
 // @access  Private (User)
 const getBookingDetails = async (req, res) => {
@@ -1821,49 +1761,84 @@ const getBookingDetails = async (req, res) => {
         };
 
         const booking = await LabBooking.findOne(query)
-            .populate('labId', 'name address city phone profileImage location')
-            .populate('phlebotomistId', 'name phone vehicleNumber profilePic status location')
-            .populate('items.tests.testId', 'testName mainCategory sampleType reportTime')
-            .populate('items.packages.packageId', 'packageName mainCategory sampleTypes reportTime')
+            .populate('labId', 'name address phone location profileImage')
+            .populate('phlebotomistId', 'name phone vehicleNumber location status')
+            .populate('items.tests.testId', 'testName sampleType')
+            .populate('items.packages.packageId', 'packageName sampleTypes')
             .lean();
 
         if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking record not found." });
+            return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        // 🚨 MULTI-PATIENT REPORTS STRUCTURE FOR FRONTEND CARDS
-        // Maps each patient to their specific report if available
-        const patientsWithReports = (booking.patients || []).map(p => {
-            const matchedReport = (booking.patientReports || []).find(pr => String(pr.patientId) === String(p.patientId));
-            return {
-                patientId: p.patientId,
-                name: p.name,
-                age: p.age,
-                gender: p.gender,
-                relation: p.relation,
-                hasReport: Boolean(matchedReport?.reportFile || p.medicalReport),
-                reportUrl: matchedReport?.reportFile || p.medicalReport || null
+        // LU-03 Privacy Gate: Driver coordinates exposed ONLY while heading to patient
+        const allowedLiveTrackingStages = ['Phlebotomist Assigned', 'Arrived'];
+        const isLiveTrackingActive = allowedLiveTrackingStages.includes(booking.status);
+
+        let liveDriverCoordinates = null;
+        if (isLiveTrackingActive && booking.phlebotomistId?.location) {
+            liveDriverCoordinates = {
+                lat: Number(booking.phlebotomistId.location.lat || 0),
+                lng: Number(booking.phlebotomistId.location.lng || 0)
             };
-        });
+        }
+
+        // LU-04: Verified published reports
+        const isReportReady = ['Report Generated', 'Completed'].includes(booking.status);
 
         return res.status(200).json({
             success: true,
             data: {
-                ...booking,
-                reportFile: booking.reportFile, // Overall / Latest report PDF
-                patientReports: booking.patientReports || [], // Dedicated array
-                patientsWithReports, // 👈 Clean list for UI buttons: Download per patient
-                isAllReportsUploaded: booking.status === 'Completed'
+                _id: booking._id,
+                bookingId: booking.bookingId,
+                status: booking.status,
+                collectionType: booking.collectionType,
+                appointmentDate: booking.appointmentDate,
+                appointmentTime: booking.appointmentTime,
+                totalPrice: booking.totalPrice || booking.billSummary?.totalAmount || 0,
+                paymentStatus: booking.paymentStatus,
+                paymentMethod: booking.paymentMethod,
+                
+                // Patient OTP (Customer only)
+                otp: booking.tracking?.otp || null,
+
+                // LU-03: GPS cut-off enforcement
+                isLiveTrackingActive,
+                driverLocation: liveDriverCoordinates,
+
+                phlebotomist: booking.phlebotomistId ? {
+                    name: booking.phlebotomistId.name,
+                    phone: isLiveTrackingActive ? booking.phlebotomistId.phone : null,
+                    vehicleNumber: booking.phlebotomistId.vehicleNumber
+                } : null,
+
+                lab: {
+                    name: booking.labId?.name || "Diagnostic Lab",
+                    address: booking.labId?.address || "",
+                    phone: booking.labId?.phone || ""
+                },
+
+                address: booking.address,
+                patients: booking.patients || [],
+                items: booking.items || { tests: [], packages: [] },
+
+                // LU-04: Published report access
+                reportFile: isReportReady ? booking.reportFile : null,
+                patientReports: isReportReady ? (booking.patientReports || []) : [],
+
+                createdAt: booking.createdAt,
+                startedAt: booking.startedAt || null,
+                arrivedAt: booking.arrivedAt || null,
+                collectedAt: booking.collectedAt || null,
+                sampleDeliveredToLabAt: booking.sampleDeliveredToLabAt || null
             }
         });
-
     } catch (error) {
-        console.error("Get Lab Booking Details Error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// @desc    Cancel Lab Booking by Patient (Blocks cancellation after blood sample is drawn)
+// @desc    Customer Cancels Lab Booking (Atomic Refund Reconciliation & Notification)
 // @route   PUT /user/labs/cancel/:id
 // @access  Private (User)
 const cancelBooking = async (req, res) => {
@@ -1874,8 +1849,8 @@ const cancelBooking = async (req, res) => {
 
         const isObjectId = mongoose.isValidObjectId(id);
         const query = {
-            ...(isObjectId ? { _id: id } : { bookingId: String(id).trim() }),
-            userId
+            userId,
+            ...(isObjectId ? { _id: id } : { bookingId: String(id).trim() })
         };
 
         const booking = await LabBooking.findOne(query);
@@ -1883,51 +1858,68 @@ const cancelBooking = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking record not found." });
         }
 
-        // 🚨 BUSINESS LOGIC GUARD: Cannot cancel after sample is already collected or delivered to lab!
-        const postCollectionStatuses = [
-            'Sample Collected', 
-            'Sample on the way to lab', 
-            'Sample Delivered to Lab', 
-            'Sample Deposited', 
-            'Testing', 
-            'Report Generated', 
-            'Completed'
-        ];
-
-        if (postCollectionStatuses.includes(booking.status)) {
-            return res.status(400).json({
-                success: false,
-                message: `Cancellation Denied: Your blood/diagnostic sample has already been collected (Current Status: '${booking.status}'). The diagnostic procedure cannot be cancelled.`
+        // Terminal states cannot be cancelled
+        const nonCancellableStates = ['Sample Collected', 'Sample on the way to lab', 'Sample Delivered to Lab', 'Testing', 'Report Generated', 'Completed', 'Cancelled', 'No-Show'];
+        if (nonCancellableStates.includes(booking.status)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: `Cannot cancel booking at '${booking.status}' stage. Sample collection is already processed.` 
             });
         }
 
-        if (booking.status === 'Cancelled' || booking.status === 'No-Show') {
-            return res.status(400).json({ success: false, message: `Booking is already in '${booking.status}' state.` });
-        }
-
-        // Release Phlebotomist if assigned
-        if (booking.phlebotomistId) {
-            await Driver.findByIdAndUpdate(booking.phlebotomistId, { $set: { status: 'Available', isOnline: true } });
-        }
+        // LU-01: Reconcile refund via universal policy
+        const { cancellationFee, refundAmount } = await processCancellationRefund(booking, 'Lab');
 
         booking.status = 'Cancelled';
-        booking.cancelReason = reason || "Cancelled by patient before sample collection.";
-        
-        // Payout refund queue
+        booking.cancelReason = reason || "Cancelled by patient";
+        if (!booking.billSummary) booking.billSummary = {};
+        booking.billSummary.cancellationFeeApplied = cancellationFee;
+
         if (booking.paymentStatus === 'Paid') {
-            booking.paymentStatus = 'Refund-Initiated';
+            booking.paymentStatus = refundAmount > 0 ? 'Refund-Initiated' : 'Refunded';
         }
 
+        const assignedDriverId = booking.phlebotomistId;
+        booking.phlebotomistId = null;
         await booking.save();
 
-        res.status(200).json({
+        // Release Phlebotomist if one was assigned
+        if (assignedDriverId) {
+            await Driver.findByIdAndUpdate(assignedDriverId, { $set: { status: 'Available', isOnline: true } });
+            await sendPushNotification(
+                assignedDriverId,
+                'driver',
+                "Task Cancelled",
+                `Collection task #${booking.bookingId} has been cancelled by the customer.`,
+                { bookingId: String(booking.bookingId), type: 'lab_task_cancelled' }
+            );
+        }
+
+        // Notify Lab Vendor
+        if (booking.labId) {
+            await sendPushNotification(
+                booking.labId,
+                'lab',
+                "Booking Cancelled",
+                `Booking #${booking.bookingId} was cancelled by the customer.`,
+                { bookingId: String(booking.bookingId), type: 'booking_cancelled' }
+            );
+        }
+
+        return res.status(200).json({
             success: true,
-            message: "Lab booking cancelled successfully before sample collection. Refund initiated if paid online.",
-            data: booking
+            message: "Booking cancelled successfully and refund reconciled.",
+            data: {
+                _id: booking._id,
+                bookingId: booking.bookingId,
+                status: "Cancelled",
+                cancellationFeeApplied: cancellationFee,
+                refundAmount: refundAmount,
+                paymentStatus: booking.paymentStatus
+            }
         });
     } catch (error) {
-        console.error("Cancel Booking Error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -3631,7 +3623,115 @@ const retryLabPayment = async (req, res) => {
     }
 };
 
+// @desc    Customer Reschedules Lab Booking (Validates Slot Availability Before Modifying Booking)
+// @route   PATCH /user/labs/reschedule/:id
+// @access  Private (User)
+const rescheduleLabBooking = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { newDate, newTimeSlot } = req.body;
+        const userId = req.user.id;
 
+        if (!newDate || !newTimeSlot) {
+            return res.status(400).json({ 
+                success: false, 
+                message: "newDate (YYYY-MM-DD) and newTimeSlot are required for rescheduling." 
+            });
+        }
+
+        const isObjectId = mongoose.isValidObjectId(id);
+        const query = {
+            userId,
+            ...(isObjectId ? { _id: id } : { bookingId: String(id).trim() })
+        };
+
+        const booking = await LabBooking.findOne(query);
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Booking record not found." });
+        }
+
+        // Only allow rescheduling before sample is collected
+        const nonReschedulableStates = ['Sample Collected', 'Sample on the way to lab', 'Sample Delivered to Lab', 'Testing', 'Report Generated', 'Completed', 'Cancelled', 'No-Show'];
+        if (nonReschedulableStates.includes(booking.status)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: `Cannot reschedule booking at '${booking.status}' stage.` 
+            });
+        }
+
+        // Validate Lab's slot capacity on newDate
+        const targetDate = moment(newDate, 'YYYY-MM-DD');
+        if (!targetDate.isValid() || targetDate.isBefore(moment().startOf('day'))) {
+            return res.status(400).json({ success: false, message: "Reschedule date cannot be in the past." });
+        }
+
+        const dayName = targetDate.format('dddd');
+        const availability = await Availability.findOne({ vendorId: booking.labId, vendorType: 'Lab' });
+
+        if (availability?.offDays && availability.offDays.includes(dayName)) {
+            return res.status(409).json({ 
+                success: false, 
+                message: `The laboratory is closed on ${dayName}s. Original booking was preserved.` 
+            });
+        }
+
+        // Check if slot is full (Max clients per slot policy)
+        if (availability?.maxClientsPerSlot && availability.maxClientsPerSlot > 0) {
+            const startOfDay = targetDate.clone().startOf('day').toDate();
+            const endOfDay = targetDate.clone().endOf('day').toDate();
+
+            const bookedCount = await LabBooking.countDocuments({
+                labId: booking.labId,
+                appointmentDate: { $gte: startOfDay, $lte: endOfDay },
+                appointmentTime: String(newTimeSlot).trim(),
+                status: { $nin: ['Cancelled', 'No-Show'] },
+                _id: { $ne: booking._id }
+            });
+
+            if (bookedCount >= availability.maxClientsPerSlot) {
+                return res.status(409).json({ 
+                    success: false, 
+                    message: "The requested time slot is fully booked. Original slot preserved." 
+                });
+            }
+        }
+
+        // If slot is valid: Update booking
+        booking.appointmentDate = targetDate.toDate();
+        booking.appointmentTime = String(newTimeSlot).trim();
+        
+        // If a driver was assigned, unassign to allow re-pooling for new time
+        const previousDriverId = booking.phlebotomistId;
+        booking.phlebotomistId = null;
+        booking.status = 'Confirmed';
+        await booking.save();
+
+        if (previousDriverId) {
+            await Driver.findByIdAndUpdate(previousDriverId, { $set: { status: 'Available', isOnline: true } });
+            await sendPushNotification(
+                previousDriverId,
+                'driver',
+                "Task Rescheduled",
+                `Booking #${booking.bookingId} was rescheduled by customer. Reassigned to pool.`,
+                { bookingId: String(booking.bookingId), type: 'lab_task_reassigned' }
+            );
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Booking rescheduled successfully.",
+            data: {
+                _id: booking._id,
+                bookingId: booking.bookingId,
+                status: booking.status,
+                appointmentDate: booking.appointmentDate,
+                appointmentTime: booking.appointmentTime
+            }
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 
 
 
@@ -3657,5 +3757,6 @@ module.exports = {
     getUserLabPrescriptionRequestDetails,
     payAndConfirmLabRequest,
     verifyLabPrescriptionPayment,
-    retryLabPayment
+    retryLabPayment,
+    rescheduleLabBooking
 };

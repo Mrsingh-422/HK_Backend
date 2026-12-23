@@ -29,7 +29,8 @@ const {
     reassignDriverStaff,
     getBookingTrackingDetails,
     getPhlebotomistActiveDetail,
-    labWalkInNoShow
+    labWalkInNoShow,
+    getLabOrderDetail
 } = require('../../../controllers/provider/Lab/LabsOrder');
 
 // Base URL: /provider/labs
@@ -110,7 +111,8 @@ router.get('/phlebotomist-detail/:phlebotomistId', protect('provider'), getPhleb
 
 router.post('/walk-in/no-show', protect('provider'), labWalkInNoShow);
 
- 
+ router.get('/order-details/:orderId', protect('provider'), getLabOrderDetail);
+
 
 
 

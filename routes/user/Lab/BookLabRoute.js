@@ -27,6 +27,7 @@ const {
     getUserLabPrescriptionRequestDetails,
     payAndConfirmLabRequest,
     verifyLabPrescriptionPayment,
+    rescheduleLabBooking
 
     
 } = require('../../../controllers/user/Lab/BookLab');
@@ -148,6 +149,8 @@ router.post(
     protect('user'), 
     verifyLabPrescriptionPayment
 );
+
+router.patch('/reschedule/:id', protect('user'), rescheduleLabBooking);
 
 
 module.exports = router;
