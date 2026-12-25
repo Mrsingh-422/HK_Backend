@@ -3,6 +3,11 @@ const path = require('path');
 const axios = require('axios');
 const FileBackup = require('../models/FileBackup');
 
+const jwt = require('jsonwebtoken');
+const LabBooking = require('../models/LabBooking');
+const Admin = require('../models/Admin');
+const { verifySignedReportQuery } = require('../utils/signedReportUrl');
+
 const LIVE_RENDER_URL = "https://hk-backend-9jm8.onrender.com";
 
 // =========================================================================
@@ -70,17 +75,87 @@ const backupUploadedFilesToMongo = async (req) => {
 // =========================================================================
 const serveAndSyncFiles = async (req, res, next) => {
     try {
-        const subPath = req.path; // e.g. /doctors/doc-123.jpg
+        const subPath = req.path;
+        const normalizedSubPath = path.posix.normalize(subPath || '/');
+
+        // =====================================================================
+        // PRIVACY GUARD: Restrict confidential patient lab reports
+        // =====================================================================
+        if (normalizedSubPath.toLowerCase().includes('/user_reports')) {
+            const hasValidSignature = verifySignedReportQuery(
+                normalizedSubPath,
+                req.query?.exp,
+                req.query?.sig
+            );
+
+            if (!hasValidSignature) {
+                const authHeader = req.headers.authorization;
+                if (!authHeader || !authHeader.startsWith('Bearer ')) {
+                    return res.status(401).json({
+                        success: false,
+                        message: "Access Denied: Authentication or valid signed report link is required."
+                    });
+                }
+
+                const token = authHeader.split(' ')[1];
+                let decoded;
+                try {
+                    const verifyOptions = process.env.NODE_ENV === 'development' ? { ignoreExpiration: true } : {};
+                    decoded = jwt.verify(token, process.env.JWT_SECRET, verifyOptions);
+                } catch (jwtErr) {
+                    return res.status(401).json({
+                        success: false,
+                        message: "Access Denied: Invalid or expired authorization token."
+                    });
+                }
+
+                const roleLower = String(decoded.role || '').toLowerCase();
+                const isAdminRole = ['admin', 'superadmin', 'subadmin'].includes(roleLower);
+
+                if (isAdminRole) {
+                    const adminExists = await Admin.exists({ _id: decoded.id, isActive: true });
+                    if (!adminExists) {
+                        return res.status(403).json({ success: false, message: "Access Denied: Inactive admin." });
+                    }
+                } else {
+                    const fileName = path.posix.basename(normalizedSubPath);
+                    const escapedFile = fileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    const pathRegex = new RegExp(`user_reports[\\\\/]${escapedFile}$`);
+
+                    const booking = await LabBooking.findOne({
+                        $or: [
+                            { reportFile: pathRegex },
+                            { 'patientReports.reportFile': pathRegex }
+                        ]
+                    }).select('userId labId').lean();
+
+                    if (!booking) {
+                        return res.status(404).json({ success: false, message: "Medical report record not found." });
+                    }
+
+                    const requesterId = String(decoded.id);
+                    const isOwnerOrLab = String(booking.userId) === requesterId || String(booking.labId) === requesterId;
+
+                    if (!isOwnerOrLab) {
+                        return res.status(403).json({
+                            success: false,
+                            message: "Access Denied: You are not authorized to view another patient's medical report."
+                        });
+                    }
+                }
+            }
+        }
+
         const localPath = path.join(__dirname, '..', 'public', 'uploads', subPath);
         const folderDir = path.dirname(localPath);
         const cleanDbPath = `/uploads${subPath}`.replace(/\\/g, '/');
 
-        // 1. Agar laptop/server ke disk par file pehle se hai -> Wahi se serve karo
+        // 1. Serve from local disk if present
         if (fs.existsSync(localPath) && fs.lstatSync(localPath).isFile()) {
             return res.sendFile(localPath);
         }
 
-        // 2. Agar disk par nahi hai -> Pehle MongoDB Backup se dhoondo
+        // 2. Restore from MongoDB FileBackup if missing on disk
         const backup = await FileBackup.findOne({
             $or: [
                 { filePath: cleanDbPath },
@@ -92,11 +167,11 @@ const serveAndSyncFiles = async (req, res, next) => {
             if (!fs.existsSync(folderDir)) fs.mkdirSync(folderDir, { recursive: true });
             fs.writeFileSync(localPath, backup.fileData.buffer || backup.fileData);
 
-            res.setHeader('Content-Type', backup.mimeType || 'image/jpeg');
+            res.setHeader('Content-Type', backup.mimeType || 'application/pdf');
             return res.sendFile(localPath);
         }
 
-        // 3. Agar Localhost par chal raha hai aur MongoDB me bhi nahi mili -> Render se live download karo
+        // 3. Fallback sync from live Render server in local dev
         if (process.env.NODE_ENV === 'development' || !process.env.RENDER) {
             try {
                 const remoteUrl = `${LIVE_RENDER_URL}/public/uploads${subPath}`;
@@ -105,11 +180,10 @@ const serveAndSyncFiles = async (req, res, next) => {
                 if (response.data) {
                     if (!fs.existsSync(folderDir)) fs.mkdirSync(folderDir, { recursive: true });
                     fs.writeFileSync(localPath, Buffer.from(response.data));
-                    console.log(`\x1b[32m[Auto-Sync Render -> Local]: Saved ${subPath}\x1b[0m`);
                     return res.sendFile(localPath);
                 }
             } catch (netErr) {
-                // Remote par bhi nahi mili
+                // Ignore remote fallback error
             }
         }
 

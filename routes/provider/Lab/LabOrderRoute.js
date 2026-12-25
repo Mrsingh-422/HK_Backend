@@ -33,6 +33,8 @@ const {
     getLabOrderDetail
 } = require('../../../controllers/provider/Lab/LabsOrder');
 
+const { getLabVendorReportSignedUrl, downloadLabVendorReport } = require('../../../controllers/user/Lab/ReportAccess');
+
 // Base URL: /provider/labs
 
 // Get statistics for dashboard
@@ -113,6 +115,15 @@ router.post('/walk-in/no-show', protect('provider'), labWalkInNoShow);
 
  router.get('/order-details/:orderId', protect('provider'), getLabOrderDetail);
 
+
+
+
+/////////////// controller in ReportAccess.js file
+// Fix LV-07 Multer mismatch (labDocUploads -> labReportUpload)
+router.post('/upload-report/:orderId', protect('provider'), labReportUpload, uploadReport);
+
+router.get('/reports/signed-url/:bookingId', protect('provider'), getLabVendorReportSignedUrl);
+router.get('/reports/download/:bookingId', protect('provider'), downloadLabVendorReport);
 
 
 

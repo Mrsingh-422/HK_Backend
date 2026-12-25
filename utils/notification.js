@@ -23,9 +23,10 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
         if (!targetId || !targetType) return;
 
         const cleanTargetId = targetId?._id ? targetId._id : targetId;
+        const normalizedTargetType = String(targetType).toLowerCase().trim();
 
-        // 1. Save in MongoDB UserNotification inbox if recipient is user
-        if (targetType === 'user') {
+        // 1. Save in MongoDB UserNotification inbox
+        if (normalizedTargetType === 'user') {
             try {
                 await UserNotification.create({
                     userId: cleanTargetId,
@@ -40,8 +41,8 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             }
         }
 
-        // 2. Save in MongoDB DriverNotification inbox if recipient is driver
-        if (targetType === 'driver') {
+        // 2. Save in MongoDB DriverNotification inbox
+        if (normalizedTargetType === 'driver') {
             try {
                 await DriverNotification.create({
                     driverId: cleanTargetId,
@@ -54,13 +55,13 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             }
         }
 
-        // 3. Save in MongoDB VendorNotification inbox if recipient is Lab, Pharmacy, or Nurse
-        if (['lab', 'pharmacy', 'nurse'].includes(targetType)) {
+        // 3. Save in MongoDB VendorNotification inbox for Lab, Pharmacy, and Nurse
+        if (['lab', 'pharmacy', 'nurse'].includes(normalizedTargetType)) {
             try {
                 const vendorModelMap = { lab: 'Lab', pharmacy: 'Pharmacy', nurse: 'Nurse' };
                 await VendorNotification.create({
                     vendorId: cleanTargetId,
-                    vendorModel: vendorModelMap[targetType],
+                    vendorModel: vendorModelMap[normalizedTargetType],
                     title: String(title),
                     message: String(body),
                     type: data.type || 'GENERAL',
@@ -72,7 +73,7 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
         }
 
         let recipient;
-        switch (targetType) {
+        switch (normalizedTargetType) {
             case 'user': recipient = await User.findById(cleanTargetId).select('fcmToken'); break;
             case 'admin': recipient = await Admin.findById(cleanTargetId).select('fcmToken'); break;
             case 'doctor': recipient = await Doctor.findById(cleanTargetId).select('fcmToken'); break;
@@ -98,8 +99,7 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             let channelId = "high_importance_channel";
             let soundName = "default";
 
-            // Driver specific notification channels
-            if (targetType === 'driver') {
+            if (normalizedTargetType === 'driver') {
                 if (recipient?.vendorType === 'Pharmacy') {
                     channelId = "pharmacy_incoming_orders_v1";
                     soundName = "pharmacy_order_alert";
@@ -113,11 +113,11 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             }
 
             // NR-05 Privacy Rule: Ensure NO patient PII in Nurse Driver notification payload
-            const safeTitle = (targetType === 'driver' && recipient?.vendorType === 'Nurse')
+            const safeTitle = (normalizedTargetType === 'driver' && recipient?.vendorType === 'Nurse')
                 ? "New Patient Visit Assigned" 
                 : String(title);
 
-            const safeBody = (targetType === 'driver' && recipient?.vendorType === 'Nurse')
+            const safeBody = (normalizedTargetType === 'driver' && recipient?.vendorType === 'Nurse')
                 ? "You have a new nursing visit assignment. Open app to view schedule."
                 : String(body);
 
@@ -148,19 +148,16 @@ const sendPushNotification = async (targetId, targetType, title, body, data = {}
             };
 
             await getMessaging().send(message);
-            console.log(`[FCM v1]: Dispatched to ${targetType} [${cleanTargetId}] on Channel: ${channelId}`);
+            console.log(`[FCM v1]: Dispatched to ${normalizedTargetType} [${cleanTargetId}] on Channel: ${channelId}`);
         }
     } catch (error) {
         if (error.code === 'messaging/registration-token-not-registered' || error.code === 'messaging/invalid-registration-token') {
-            if (targetType === 'driver') {
-                await Driver.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
-            } else if (targetType === 'lab') {
-                await Lab.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
-            } else if (targetType === 'pharmacy') {
-                await Pharmacy.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
-            } else if (targetType === 'nurse') {
-                await Nurse.findByIdAndUpdate(targetId, { $set: { fcmToken: null } });
-            }
+            const cleanTargetId = targetId?._id ? targetId._id : targetId;
+            const normType = String(targetType).toLowerCase().trim();
+            if (normType === 'driver') await Driver.findByIdAndUpdate(cleanTargetId, { $set: { fcmToken: null } });
+            else if (normType === 'lab') await Lab.findByIdAndUpdate(cleanTargetId, { $set: { fcmToken: null } });
+            else if (normType === 'pharmacy') await Pharmacy.findByIdAndUpdate(cleanTargetId, { $set: { fcmToken: null } });
+            else if (normType === 'nurse') await Nurse.findByIdAndUpdate(cleanTargetId, { $set: { fcmToken: null } });
         } else {
             console.error("FCM Push Error:", error.message);
         }

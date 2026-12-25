@@ -31,6 +31,7 @@ const {
 
     
 } = require('../../../controllers/user/Lab/BookLab');
+const { getUserReportSignedUrl, downloadUserLabReport } = require('../../../controllers/user/Lab/ReportAccess');
 
 // Base URL: /user/labs
 
@@ -153,4 +154,11 @@ router.post(
 router.patch('/reschedule/:id', protect('user'), rescheduleLabBooking);
 
 
+
+
+
+
+// controller in ReportAccess.js file
+router.get('/reports/signed-url/:bookingId', protect('user'), getUserReportSignedUrl);
+router.get('/reports/download/:bookingId', protect('user'), downloadUserLabReport);
 module.exports = router;

@@ -109,25 +109,31 @@ const labBookingSchema = new mongoose.Schema({
     status: {
         type: String,
         enum: [
-            'Prescription Uploaded', // User just uploaded photo
-            'Under Review',          // Lab is checking prescription
-            'Tests Added',           // Lab suggested tests (Wait for User confirmation)
-            'Pending',               // User confirmed but payment pending (for Online)
-            'Confirmed',             // Order ready to process
-            'Phlebotomist Assigned', // Lab assigned a Driver/Phlebotomist
-            'Arrived',               // Driver reached
-            'Sample Collected',      // Driver reached and took blood sample
-            'Sample on the way to lab',   // NAYA STATUS 1 (Sample lab ke raste me hai)
-            'Sample Delivered to Lab',    // NAYA STATUS 2 (Lab me deliver ho gaya)
+            'Prescription Uploaded',
+            'Under Review',
+            'Tests Added',
+            'Pending',
+            'Confirmed',
+            'Phlebotomist Assigned',
+            'Arrived',
+            'Sample Collected',
+            'Sample on the way to lab',
+            'Sample Delivered to Lab',
             'Sample Deposited',
-            'Testing',               // Sample reached lab and in-process
-            'Report Generated',      // Result ready
-            'Completed',             // Report uploaded and sent to User
+            'Sample Received At Lab',
+            'Sample Rejected',
+            'Recollection Required',
+            'Testing',
+            'Report Generated',
+            'Completed',
+            'Rejected',
             'Cancelled',
             'No-Show'
         ],
         default: 'Pending'
     },
+    sampleRejectionReason: { type: String, default: null },
+    recollectionCount: { type: Number, default: 0 },
 
     // Link to Driver model where vendorType is 'Lab'
     phlebotomistId: { type: mongoose.Schema.Types.ObjectId, ref: 'Driver', default: null },

@@ -120,6 +120,105 @@ const PoliceStaff = require('../models/PoliceStaff');
 // };
 
 // 1. Verify Token & Identify User Type (Case-Insensitive Role Resolution)
+// const protect = (modelType) => async (req, res, next) => {
+//     let token;
+//     if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
+//         try {
+//             token = req.headers.authorization.split(' ')[1];
+
+//             // Development Mode: No Expiry Check
+//             const verifyOptions = process.env.NODE_ENV === 'development' ? { ignoreExpiration: true } : {};
+//             const decoded = jwt.verify(token, process.env.JWT_SECRET, verifyOptions);
+
+//             let user;
+//             const decodedRoleLower = decoded.role ? String(decoded.role).toLowerCase() : '';
+
+//             // Normalize modelType to lowercase string safely
+//             let activeModelType;
+//             if (Array.isArray(modelType)) {
+//                 const lowerArray = modelType.map(m => String(m).toLowerCase());
+//                 activeModelType = lowerArray.includes(decodedRoleLower) ? decodedRoleLower : lowerArray[0];
+//             } else {
+//                 activeModelType = String(modelType).toLowerCase();
+//             }
+
+//             // Model Selection Logic based on resolved lowercase activeModelType
+//             switch (activeModelType) {
+//                 case 'admin':
+//                     user = await Admin.findById(decoded.id).populate('roleType');
+//                     break;
+//                 case 'user':
+//                     user = await User.findById(decoded.id);
+//                     break;
+//                 case 'doctor':
+//                 case 'hospital-doctor':
+//                     user = await Doctor.findById(decoded.id);
+//                     break;
+//                 case 'hospital':
+//                     user = await Hospital.findById(decoded.id);
+//                     break;
+//                 case 'lab':
+//                     user = await Lab.findById(decoded.id);
+//                     break;
+//                 case 'pharmacy':
+//                     user = await Pharmacy.findById(decoded.id);
+//                     break;
+//                 case 'nurse':
+//                     user = await Nurse.findById(decoded.id);
+//                     break;
+//                 case 'driver':
+//                     user = await Driver.findById(decoded.id);
+//                     break;
+//                 case 'provider':
+//                     user = await Lab.findById(decoded.id) || 
+//                            await Pharmacy.findById(decoded.id) || 
+//                            await Nurse.findById(decoded.id);
+//                     break;
+//                 case 'ambulance':
+//                 case 'hospital-ambulance':
+//                     user = await Ambulance.findById(decoded.id);
+//                     break;
+//                 case 'fire-hq':
+//                     user = await FireHQ.findById(decoded.id);
+//                     break;
+//                 case 'fire-station':
+//                     user = await FireStation.findById(decoded.id);
+//                     break;
+//                 case 'fire-staff':
+//                     user = await FireStaff.findById(decoded.id);
+//                     break;
+//                 case 'police-hq':
+//                     user = await PoliceHQ.findById(decoded.id);
+//                     break;
+//                 case 'police-station':
+//                     user = await PoliceStation.findById(decoded.id);
+//                     break;
+//                 case 'police-staff':
+//                     user = await PoliceStaff.findById(decoded.id);
+//                     break;
+//                 default:
+//                     return res.status(400).json({ message: 'Invalid Model Type in Middleware' });
+//             }
+
+//             if (!user) return res.status(401).json({ message: 'User not found' });
+
+//             // Deactivation Check (Common for all)
+//             if (user.isActive === false) {
+//                 return res.status(403).json({ message: 'Account is deactivated' });
+//             }
+
+//             req.user = user; 
+//             next();
+//         } catch (error) {
+//             console.error("Auth Error:", error.message);
+//             res.status(401).json({ message: 'Not authorized, invalid token' });
+//         }
+//     } else {
+//         res.status(401).json({ message: 'Not authorized, no token' });
+//     }
+// };
+
+
 const protect = (modelType) => async (req, res, next) => {
     let token;
     if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
@@ -133,7 +232,6 @@ const protect = (modelType) => async (req, res, next) => {
             let user;
             const decodedRoleLower = decoded.role ? String(decoded.role).toLowerCase() : '';
 
-            // Normalize modelType to lowercase string safely
             let activeModelType;
             if (Array.isArray(modelType)) {
                 const lowerArray = modelType.map(m => String(m).toLowerCase());
@@ -142,7 +240,6 @@ const protect = (modelType) => async (req, res, next) => {
                 activeModelType = String(modelType).toLowerCase();
             }
 
-            // Model Selection Logic based on resolved lowercase activeModelType
             switch (activeModelType) {
                 case 'admin':
                     user = await Admin.findById(decoded.id).populate('roleType');
@@ -202,7 +299,12 @@ const protect = (modelType) => async (req, res, next) => {
 
             if (!user) return res.status(401).json({ message: 'User not found' });
 
-            // Deactivation Check (Common for all)
+            // Enforce session revocation after explicit provider logout
+            if (['provider', 'lab', 'pharmacy', 'nurse'].includes(activeModelType) && user.token === null) {
+                return res.status(401).json({ success: false, message: 'Session logged out. Please login again.' });
+            }
+
+            // Deactivation Check
             if (user.isActive === false) {
                 return res.status(403).json({ message: 'Account is deactivated' });
             }

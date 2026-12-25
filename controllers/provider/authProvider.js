@@ -10,6 +10,8 @@ const { deleteFile } = require('../../utils/fileHandler');
 const { verifyFirebasePhoneToken } = require('../../utils/firebaseAuthHelper');
 const { checkAndConsumeOtpLimit } = require('../../utils/otpRateLimiterHelper');
 
+const mongoose = require('mongoose');
+const VendorNotification = require('../../models/VendorNotification');
 
 // Helper: Token Generation
 const generateToken = (id, role) => {
@@ -183,7 +185,7 @@ const registerProvider = async (req, res) => {
 
 
 // ==========================================
-// 2. LOGIN PROVIDER (Flow-Based Logic + Optional FCM Rotation)
+// 2. LOGIN PROVIDER (Flow-Based Logic + Cross-Provider FCM Rotation)
 // endpoint: POST /api/auth/provider/login
 // ==========================================
 const loginProvider = async (req, res) => {
@@ -193,14 +195,13 @@ const loginProvider = async (req, res) => {
         const Model = getModelByCategory(category);
         if (!Model) return res.status(400).json({ message: "Specify category (Lab/Pharmacy/Nurse)" });
 
-        let query = email ? { email: email.toLowerCase() } : { phone };
+        let query = email ? { email: email.toLowerCase().trim() } : { phone };
         const provider = await Model.findOne(query).select('+password');
 
         if (!provider || !(await bcrypt.compare(String(password), provider.password))) {
             return res.status(400).json({ message: 'Invalid Credentials' });
         }
 
-        // Security Lock: Block login if Provider is inactive/disabled by Admin
         if (provider.isActive === false) {
             return res.status(403).json({ 
                 success: false, 
@@ -219,11 +220,9 @@ const loginProvider = async (req, res) => {
 
         if (provider.profileStatus === 'Incomplete') {
             const token = provider.token || generateToken(provider._id, category);
-            
             if (!provider.token) {
                 await Model.findByIdAndUpdate(provider._id, { $set: { token: token } });
             }
-
             return res.status(200).json({ 
                 success: true, 
                 fullAccess: false, 
@@ -235,11 +234,9 @@ const loginProvider = async (req, res) => {
 
         if (provider.profileStatus === 'Rejected') {
             const token = provider.token || generateToken(provider._id, category);
-            
             if (!provider.token) {
                 await Model.findByIdAndUpdate(provider._id, { $set: { token: token } });
             }
-
             return res.status(200).json({ 
                 success: true, 
                 fullAccess: false, 
@@ -264,7 +261,6 @@ const loginProvider = async (req, res) => {
             updatePayload.token = token;
         }
 
-        // Unbind device FCM token from all prior provider accounts before assigning to current account
         if (fcmToken && String(fcmToken).trim() !== "") {
             const cleanFcmToken = String(fcmToken).trim();
             await Promise.all([
@@ -294,14 +290,14 @@ const loginProvider = async (req, res) => {
     }
 };
 
-// @desc    Update Lab/Pharmacy/Nurse Vendor FCM Device Token (Unbinds across all provider models on account switch)
+// @desc    Update Lab/Pharmacy/Nurse Vendor FCM Device Token (Stops prior account alerts on account switch)
 // @route   PATCH /api/auth/provider/fcm-token
 // @access  Private (Provider)
 const updateProviderFcmToken = async (req, res) => {
     try {
         const { fcmToken } = req.body;
-        const providerId = req.user.id;
-        const role = req.user.role; // 'Lab', 'Pharmacy', or 'Nurse'
+        const providerId = req.user._id || req.user.id;
+        const role = req.user.role || req.user.category;
 
         if (!fcmToken || String(fcmToken).trim() === "") {
             return res.status(400).json({ success: false, message: "fcmToken is required." });
@@ -313,7 +309,6 @@ const updateProviderFcmToken = async (req, res) => {
             return res.status(400).json({ success: false, message: "Invalid Provider Role" });
         }
 
-        // Unbind device FCM token from all other Lab, Pharmacy, and Nurse accounts to prevent cross-account push leaks
         await Promise.all([
             Lab.updateMany({ fcmToken: cleanToken, _id: { $ne: providerId } }, { $set: { fcmToken: null } }),
             Pharmacy.updateMany({ fcmToken: cleanToken, _id: { $ne: providerId } }, { $set: { fcmToken: null } }),
@@ -334,13 +329,13 @@ const updateProviderFcmToken = async (req, res) => {
     }
 };
 
-// @desc    Vendor Device Logout (Clears auth token and fcmToken to stop push alerts immediately)
+// @desc    Vendor Device Logout (Revokes auth session token and unbinds FCM token)
 // @route   POST /api/auth/provider/logout
 // @access  Private (Provider)
 const logoutProvider = async (req, res) => {
     try {
-        const providerId = req.user.id;
-        const role = req.user.role; // 'Lab', 'Pharmacy', or 'Nurse'
+        const providerId = req.user._id || req.user.id;
+        const role = req.user.role || req.user.category;
 
         const Model = getModelByCategory(role);
         if (!Model) {
@@ -364,61 +359,77 @@ const logoutProvider = async (req, res) => {
     }
 };
 
-// @desc    Get Vendor Notification Inbox (Paginated)
+// @desc    Get Vendor Notification Inbox (Crash-proof pagination + ObjectId normalization)
 // @route   GET /api/auth/provider/notifications
 // @access  Private (Provider)
 const getProviderNotifications = async (req, res) => {
     try {
-        const vendorId = req.user.id;
-        const page = Math.max(1, parseInt(req.query.page) || 1);
-        const limit = Math.max(1, Math.min(50, parseInt(req.query.limit) || 20));
+        const rawVendorId = req.user._id || req.user.id;
+        if (!rawVendorId || !mongoose.isValidObjectId(rawVendorId)) {
+            return res.status(401).json({ success: false, message: "Invalid provider session." });
+        }
+
+        const vendorObjId = new mongoose.Types.ObjectId(rawVendorId);
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.max(1, Math.min(50, parseInt(req.query.limit, 10) || 20));
         const skip = (page - 1) * limit;
 
-        const [notifications, total, unreadCount] = await Promise.all([
-            VendorNotification.find({ vendorId })
+        const [notifications, totalRecords, unreadCount] = await Promise.all([
+            VendorNotification.find({ vendorId: vendorObjId })
                 .sort({ createdAt: -1 })
                 .skip(skip)
                 .limit(limit)
                 .lean(),
-            VendorNotification.countDocuments({ vendorId }),
-            VendorNotification.countDocuments({ vendorId, isRead: false })
+            VendorNotification.countDocuments({ vendorId: vendorObjId }),
+            VendorNotification.countDocuments({ vendorId: vendorObjId, isRead: false })
         ]);
+
+        const totalPages = Math.ceil(totalRecords / limit) || 1;
 
         return res.status(200).json({
             success: true,
             unreadCount,
             count: notifications.length,
-            totalRecords: total,
-            totalPages: Math.ceil(total / limit),
+            totalRecords,
+            totalPages,
             currentPage: page,
+            hasNextPage: page < totalPages,
             data: notifications
         });
     } catch (error) {
+        console.error("Get Provider Notifications Error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// @desc    Mark Single Vendor Notification as Read
+// @desc    Mark Single Vendor Notification as Read (Validates ObjectId to prevent 500 CastError)
 // @route   PATCH /api/auth/provider/notifications/read/:id
 // @access  Private (Provider)
 const markProviderNotificationRead = async (req, res) => {
     try {
         const { id } = req.params;
-        const vendorId = req.user.id;
+        const vendorId = req.user._id || req.user.id;
+
+        if (!mongoose.isValidObjectId(id)) {
+            return res.status(400).json({ success: false, message: "Invalid notification ID format." });
+        }
 
         const updated = await VendorNotification.findOneAndUpdate(
             { _id: id, vendorId },
             { $set: { isRead: true } },
             { new: true }
-        );
+        ).lean();
 
         if (!updated) {
             return res.status(404).json({ success: false, message: "Notification not found." });
         }
 
+        const unreadCount = await VendorNotification.countDocuments({ vendorId, isRead: false });
+
         return res.status(200).json({
             success: true,
             message: "Notification marked as read.",
+            unreadCount,
             data: updated
         });
     } catch (error) {
@@ -431,7 +442,7 @@ const markProviderNotificationRead = async (req, res) => {
 // @access  Private (Provider)
 const markAllProviderNotificationsRead = async (req, res) => {
     try {
-        const vendorId = req.user.id;
+        const vendorId = req.user._id || req.user.id;
 
         const result = await VendorNotification.updateMany(
             { vendorId, isRead: false },
@@ -441,12 +452,15 @@ const markAllProviderNotificationsRead = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "All notifications marked as read.",
-            modifiedCount: result.modifiedCount || 0
+            modifiedCount: result.modifiedCount || 0,
+            unreadCount: 0
         });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
+
 
 // 2. NEW PROVIDER STATUS TOGGLE API
 const toggleProviderOnlineStatus = async (req, res) => {

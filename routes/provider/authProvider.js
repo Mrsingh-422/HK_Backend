@@ -38,7 +38,6 @@ router.put('/upload-docs/nurse', protect('nurse'), nurseDocUploads, uploadNurseD
 router.get('/profile', protect('provider'), getProviderProfile);
 
 router.patch('/fcm-token', protect('provider'), updateProviderFcmToken);
-
 router.post('/logout', protect('provider'), logoutProvider);
 router.get('/notifications', protect('provider'), getProviderNotifications);
 router.patch('/notifications/read/:id', protect('provider'), markProviderNotificationRead);

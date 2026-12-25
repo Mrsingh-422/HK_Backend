@@ -206,7 +206,7 @@ const getRefundInitiatedList = async (req, res) => {
     }
 };
 
-// @desc    Execute refund for a booking (Supports Hospital Early-Discharge Refunds + Cancellation Refunds)
+// @desc    Execute refund for a booking atomically (Prevents duplicate Razorpay refunds on retries/concurrency)
 // @route   POST /api/admin/refunds/process
 // @access  Private (Admin)
 const processAdminRefund = async (req, res) => {
@@ -224,23 +224,51 @@ const processAdminRefund = async (req, res) => {
 
         const isObjectId = mongoose.Types.ObjectId.isValid(bookingId);
         const searchConditions = [];
-
-        if (isObjectId) {
-            searchConditions.push({ _id: bookingId });
-        }
+        if (isObjectId) searchConditions.push({ _id: bookingId });
         searchConditions.push({ orderId: bookingId });
         searchConditions.push({ bookingId: bookingId });
 
-        const booking = await TargetModel.findOne({ $or: searchConditions });
+        const existingBooking = await TargetModel.findOne({ $or: searchConditions }).lean();
 
-        if (!booking) {
+        if (!existingBooking) {
             return res.status(404).json({ success: false, message: `Booking record not found for identifier: '${bookingId}'` });
         }
 
-        if (booking.paymentStatus !== 'Refund-Initiated') {
+        if (existingBooking.paymentStatus === 'Refunded') {
+            return res.status(409).json({
+                success: false,
+                message: "Refund has already been completed for this booking.",
+                refundId: existingBooking.paymentDetails?.refundId || null
+            });
+        }
+
+        if (existingBooking.paymentStatus !== 'Refund-Initiated') {
             return res.status(400).json({ 
                 success: false, 
-                message: `This booking is not flagged for refund. Current payment status is '${booking.paymentStatus}'.` 
+                message: `This booking is not flagged for refund. Current payment status is '${existingBooking.paymentStatus}'.` 
+            });
+        }
+
+        // Atomic concurrency lock: claim the refund before invoking Razorpay
+        const lockToken = `LOCK_${Date.now()}`;
+        const booking = await TargetModel.findOneAndUpdate(
+            {
+                _id: existingBooking._id,
+                paymentStatus: 'Refund-Initiated',
+                $or: [
+                    { 'paymentDetails.refundId': { $exists: false } },
+                    { 'paymentDetails.refundId': null },
+                    { 'paymentDetails.refundId': "" }
+                ]
+            },
+            { $set: { 'paymentDetails.refundId': lockToken } },
+            { new: true }
+        );
+
+        if (!booking) {
+            return res.status(409).json({
+                success: false,
+                message: "Refund is already being processed or has already been refunded."
             });
         }
 
@@ -248,7 +276,6 @@ const processAdminRefund = async (req, res) => {
         let refundAmount = 0;
 
         if (vendorModel === 'Doctor' || vendorModel === 'Hospital') {
-            // Check 1: Is this an Early-Discharge IPD Refund?
             const earlyDischargeRefund = Number(
                 booking.pricingBreakdown?.unusedDaysRefund || 
                 booking.pricingBreakdown?.refundDueToUser || 
@@ -275,17 +302,17 @@ const processAdminRefund = async (req, res) => {
             }
         } else if (vendorModel === 'Lab') {
             const penalty = (booking.billSummary?.cancellationFeeApplied || 0) + (booking.billSummary?.noShowFeeApplied || 0);
-            refundAmount = (booking.billSummary?.totalAmount || 0) - penalty;
+            refundAmount = (booking.billSummary?.totalAmount || booking.totalPrice || 0) - penalty;
         } else if (vendorModel === 'Ambulance') {
             const penalty = (booking.pricing?.cancellationFeeApplied || 0) + (booking.pricing?.noShowFeeApplied || 0);
             refundAmount = (booking.pricing?.total || 0) - penalty;
         }
 
         if (refundAmount <= 0) {
+            await TargetModel.findByIdAndUpdate(booking._id, { $set: { 'paymentDetails.refundId': "" } });
             return res.status(400).json({ success: false, message: "Refund amount must be greater than 0." });
         }
 
-        // For COD, Counter Cash, or Free subscription bookings
         const isOfflineOrFree = !paymentId || 
                                 paymentId.startsWith('FREE-') || 
                                 paymentId.startsWith('COUNTER-') || 
@@ -294,6 +321,8 @@ const processAdminRefund = async (req, res) => {
 
         if (isOfflineOrFree) {
             booking.paymentStatus = 'Refunded';
+            if (!booking.paymentDetails) booking.paymentDetails = {};
+            booking.paymentDetails.refundId = `LOCAL_REF_${Date.now()}`;
             if (booking.pricingBreakdown?.settlementStatus === 'Refund-Initiated') {
                 booking.pricingBreakdown.settlementStatus = 'Refunded';
             }
@@ -304,26 +333,30 @@ const processAdminRefund = async (req, res) => {
             return res.status(200).json({ 
                 success: true, 
                 message: "Counter/COD/Free booking marked as refunded locally.",
+                refundId: booking.paymentDetails.refundId,
                 data: booking
             });
         }
 
-        // Trigger Razorpay Refund
         const trackingReference = booking.orderId || booking.bookingId || booking._id.toString();
-        const refundResponse = await refundRazorpayPayment(paymentId, refundAmount, trackingReference);
+        let refundResponse;
+        try {
+            refundResponse = await refundRazorpayPayment(paymentId, refundAmount, trackingReference);
+        } catch (rzpErr) {
+            // Rollback lock if Razorpay fails so Admin can safely retry
+            await TargetModel.findByIdAndUpdate(booking._id, { $set: { 'paymentDetails.refundId': "" } });
+            throw rzpErr;
+        }
 
         booking.paymentStatus = 'Refunded';
         if (booking.pricingBreakdown?.settlementStatus === 'Refund-Initiated') {
             booking.pricingBreakdown.settlementStatus = 'Refunded';
         }
-        
         if (booking.returnDetails && booking.returnDetails.status === 'Approved') {
             booking.returnDetails.status = 'Completed';
         }
-
-        if (booking.paymentDetails) {
-            booking.paymentDetails.refundId = refundResponse.id;
-        }
+        if (!booking.paymentDetails) booking.paymentDetails = {};
+        booking.paymentDetails.refundId = refundResponse.id;
 
         await booking.save();
 
