@@ -132,6 +132,7 @@ const labBookingSchema = new mongoose.Schema({
         ],
         default: 'Pending'
     },
+    collectionAttempt: { type: Number, default: 1 },
     sampleRejectionReason: { type: String, default: null },
     recollectionCount: { type: Number, default: 0 },
 

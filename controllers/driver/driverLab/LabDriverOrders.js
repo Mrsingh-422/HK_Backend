@@ -330,7 +330,7 @@ const getOrderDetail = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        // Ownership check: 403 Forbidden on cross-driver access
+        // Ownership check
         if (order.phlebotomistId && String(order.phlebotomistId) !== String(driverId)) {
             return res.status(403).json({ success: false, message: "Access Denied: This task belongs to another phlebotomist." });
         }
@@ -347,6 +347,9 @@ const getOrderDetail = async (req, res) => {
                 bookingId: order.bookingId,
                 status: order.status,
                 collectionType: order.collectionType,
+                collectionAttempt: order.collectionAttempt || 1, // 👈 Identifies current attempt
+                recollectionCount: order.recollectionCount || 0,
+                sampleRejectionReason: order.sampleRejectionReason || null,
                 appointmentDate: order.appointmentDate,
                 appointmentTime: order.appointmentTime,
                 totalPrice: Number(order.totalPrice || order.billSummary?.totalAmount || 0),
@@ -354,7 +357,6 @@ const getOrderDetail = async (req, res) => {
                 paymentStatus: order.paymentStatus || 'Pending',
                 isPaid: order.paymentStatus === 'Paid',
 
-                // Dual Destination Routing (LB-04)
                 address: {
                     name: order.address?.name || order.userId?.name || "Patient",
                     phone: order.address?.phone || order.userId?.phone || "",
@@ -378,7 +380,6 @@ const getOrderDetail = async (req, res) => {
                 patients: order.patients || [],
                 items: order.items || { tests: [], packages: [] },
 
-                // Timestamps (LB-05)
                 createdAt: order.createdAt,
                 startedAt: order.startedAt || null,
                 arrivedAt: order.arrivedAt || null,
@@ -390,6 +391,7 @@ const getOrderDetail = async (req, res) => {
             }
         });
     } catch (error) { 
+        console.error("Get Order Detail Error:", error);
         return res.status(500).json({ success: false, message: error.message }); 
     }
 };
@@ -541,72 +543,132 @@ const respondToOrder = async (req, res) => {
     }
 };
 
-// Start Trip Delivery (Figma Screen 9 "Start Service" Button)
+// @desc    Phlebotomist starts journey to patient (Enforces that task is in 'Phlebotomist Assigned' stage)
+// @route   PATCH /driver/lab/orders/start/:orderId
+// @access  Private (Driver)
 const startDelivery = async (req, res) => {
     try {
         const { orderId } = req.params;
         const driverId = req.user.id;
 
-        const order = await LabBooking.findById(orderId);
-        if (!order) return res.status(404).json({ message: "Order not found" });
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = {
+            ...(isObjectId ? { _id: orderId } : { bookingId: String(orderId).trim() }),
+            phlebotomistId: driverId
+        };
 
-        if (!order.phlebotomistId || order.phlebotomistId.toString() !== driverId) {
-            return res.status(403).json({ message: "Unauthorized operation" });
+        const order = await LabBooking.findOne(query);
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found or not assigned to you." });
         }
 
-        order.status = 'Phlebotomist Assigned'; 
+        // Guard: A retired or completed trip cannot be re-started
+        if (order.status !== 'Phlebotomist Assigned') {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot start trip. Current order status is '${order.status}'.`
+            });
+        }
+
         order.startedAt = new Date();
         await order.save();
 
-        res.json({ success: true, message: "Sample collection trip started!", data: order });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        // Customer notification
+        if (order.userId) {
+            await sendPushNotification(
+                order.userId,
+                'user',
+                "Phlebotomist On The Way! 🛵",
+                "Your phlebotomist has started travelling to your address for blood sample collection.",
+                { bookingId: String(order.bookingId), type: 'phlebotomist_started_travel' }
+            );
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Sample collection trip started!",
+            data: {
+                _id: order._id,
+                bookingId: order.bookingId,
+                status: order.status,
+                startedAt: order.startedAt,
+                collectionAttempt: order.collectionAttempt || 1
+            }
+        });
+    } catch (error) {
+        console.error("Start Delivery Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
 };
 
-// ==========================================
-// 1. ARRIVED AT PATIENT HOME (Returns Patient Phone for Firebase SMS)
-// Endpoint: PATCH /driver/lab/orders/arrive/:orderId
-// ==========================================
+// @desc    Phlebotomist arrives at patient destination
+// @route   PATCH /driver/lab/orders/arrive/:orderId
+// @access  Private (Driver)
 const arriveAtLocation = async (req, res) => {
     try {
         const { orderId } = req.params;
         const driverId = req.user.id;
 
-        const driver = await Driver.findById(driverId);
-        const order = await LabBooking.findById(orderId).populate('userId', 'fcmToken name phone');
-        if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = {
+            ...(isObjectId ? { _id: orderId } : { bookingId: String(orderId).trim() }),
+            phlebotomistId: driverId
+        };
 
-        if (!order.phlebotomistId || order.phlebotomistId.toString() !== driverId) {
-            return res.status(403).json({ success: false, message: "Unauthorized operation" });
+        const driver = await Driver.findById(driverId);
+        const order = await LabBooking.findOne(query).populate('userId', 'fcmToken name phone');
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found or not assigned to you." });
+        }
+
+        // Guard: Must be coming from Phlebotomist Assigned stage
+        if (order.status === 'Arrived') {
+            const patientPhone = order.address?.phone || order.userId?.phone;
+            const cleanPhone = patientPhone ? patientPhone.trim().replace(/\D/g, "").slice(-10) : "";
+            return res.status(200).json({
+                success: true,
+                message: "Already arrived at location.",
+                patientPhone: `+91${cleanPhone}`,
+                bookingId: order.bookingId,
+                collectionAttempt: order.collectionAttempt || 1
+            });
+        }
+
+        if (order.status !== 'Phlebotomist Assigned') {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot mark arrived. Order is currently in '${order.status}' stage.`
+            });
         }
 
         order.arrivedAt = new Date();
         order.status = 'Arrived';
         await order.save();
 
-        // Customer contact details
         const patientPhone = order.address?.phone || order.userId?.phone;
         const cleanPhone = patientPhone ? patientPhone.trim().replace(/\D/g, "").slice(-10) : "";
         const formattedPatientPhone = `+91${cleanPhone}`;
 
-        // Alert patient that phlebotomist has arrived
-        if (order.userId) {
+        if (order.userId?._id) {
             await sendPushNotification(
                 order.userId._id,
                 'user',
                 "Phlebotomist Arrived! 🩸",
-                `Phlebotomist ${driver?.name || ''} has arrived for diagnostic blood collection. Please share the SMS verification OTP with the staff.`,
-                { bookingId: order._id.toString(), type: 'lab_phlebotomist_arrived' }
+                `Phlebotomist ${driver?.name || ''} has arrived. Please share your pickup OTP.`,
+                { bookingId: String(order.bookingId), type: 'lab_phlebotomist_arrived' }
             );
         }
 
-        res.json({ 
+        return res.status(200).json({ 
             success: true, 
-            message: "Phlebotomist arrived at patient location. Trigger Firebase SMS OTP to patient's phone.",
-            patientPhone: formattedPatientPhone, // 👈 Phlebotomist App uses this to trigger Firebase SMS
-            bookingId: order.bookingId 
+            message: "Phlebotomist arrived at patient location.",
+            patientPhone: formattedPatientPhone,
+            bookingId: order.bookingId,
+            collectionAttempt: order.collectionAttempt || 1
         });
     } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        console.error("Arrive at Location Error:", error);
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 
@@ -634,6 +696,7 @@ const verifySampleCollection = async (req, res) => {
             return res.status(404).json({ success: false, message: "Order not found or not assigned to you." });
         }
 
+        // Idempotency: If already collected in this attempt, return cleanly
         if (order.status === 'Sample Collected' || order.status === 'Sample on the way to lab') {
             return res.status(200).json({
                 success: true,
@@ -642,11 +705,21 @@ const verifySampleCollection = async (req, res) => {
                     _id: order._id,
                     bookingId: order.bookingId,
                     status: order.status,
-                    collectedAt: order.collectedAt
+                    collectedAt: order.collectedAt,
+                    collectionAttempt: order.collectionAttempt || 1
                 }
             });
         }
 
+        // Guard: Driver must be at Arrived stage to collect sample
+        if (order.status !== 'Arrived') {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot verify sample collection. You must be at patient destination (Current status: '${order.status}').`
+            });
+        }
+
+        // Verify OTP strictly
         const incomingOtp = String(otp || "").trim();
         const expectedOtp = order.tracking?.otp ? String(order.tracking.otp).trim() : null;
 
@@ -661,7 +734,7 @@ const verifySampleCollection = async (req, res) => {
         order.status = 'Sample Collected';
         order.collectedAt = now;
 
-        // BE-LAB-03: Invalidate and destroy collection OTP permanently
+        // BE-LAB-03: Destroy collection OTP immediately after verification
         if (order.tracking) {
             order.tracking.otp = null;
             order.tracking.otpInvalidatedAt = now;
@@ -676,7 +749,8 @@ const verifySampleCollection = async (req, res) => {
                 _id: order._id,
                 bookingId: order.bookingId,
                 status: order.status,
-                collectedAt: now
+                collectedAt: now,
+                collectionAttempt: order.collectionAttempt || 1
             } 
         });
     } catch (error) { 
@@ -758,7 +832,7 @@ const startSampleTransitToLab = async (req, res) => {
 const deliverSampleToLab = async (req, res) => {
     try {
         const targetId = req.params.id || req.params.orderId;
-        const { labDepositName } = req.body; 
+        const { labDepositName } = req.body || {}; 
         const driverId = req.user.id;
 
         const isObjectId = mongoose.isValidObjectId(targetId);
@@ -770,6 +844,15 @@ const deliverSampleToLab = async (req, res) => {
         const order = await LabBooking.findOne(query).populate('userId', 'name phone fcmToken');
         if (!order) {
             return res.status(404).json({ success: false, message: "Order not found or unauthorized access." });
+        }
+
+        // Guard: Must have collected sample first
+        const validDepositPreStates = ['Sample Collected', 'Sample on the way to lab'];
+        if (!validDepositPreStates.includes(order.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot deposit sample at lab. Current status is '${order.status}'.`
+            });
         }
 
         const now = new Date();
@@ -805,10 +888,12 @@ const deliverSampleToLab = async (req, res) => {
                 bookingId: order.bookingId,
                 status: "Sample Delivered to Lab",
                 depositedAt: now.toISOString(),
-                labDepositName: depositDesk
+                labDepositName: depositDesk,
+                collectionAttempt: order.collectionAttempt || 1
             } 
         });
     } catch (error) { 
+        console.error("Deliver Sample to Lab Error:", error);
         return res.status(500).json({ success: false, message: error.message }); 
     }
 };

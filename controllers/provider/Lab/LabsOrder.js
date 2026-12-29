@@ -164,7 +164,9 @@ const handleOrderAction = async (req, res) => {
     }
 };
 
-// 4. ASSIGN PHLEBOTOMIST
+// @desc    Assign Phlebotomist to Booking (Generates Fresh OTP on first assignment & recollection attempts)
+// @route   PATCH /provider/labs/assign-staff/:orderId
+// @access  Private (Lab Vendor)
 const assignStaff = async (req, res) => {
     try {
         const { phlebotomistId } = req.body;
@@ -188,45 +190,76 @@ const assignStaff = async (req, res) => {
             vendorType: 'Lab'
         });
 
-        if (!driver || driver.status === 'Offline') {
+        if (!driver || driver.status === 'Offline' || driver.isOnline === false) {
             return res.status(400).json({ 
                 success: false, 
                 message: "Phlebotomist not found or is currently Offline." 
             });
         }
 
-        const booking = await LabBooking.findOneAndUpdate(
-            { _id: orderObjectId, labId: labObjectId },
-            { 
-                $set: {
-                    phlebotomistId: phlebotomistObjectId, 
-                    status: 'Phlebotomist Assigned' 
-                }
-            },
-            { new: true }
-        );
+        const booking = await LabBooking.findOne({ _id: orderObjectId, labId: labObjectId });
+        if (!booking) {
+            return res.status(404).json({ success: false, message: "Order not found or unauthorized access." });
+        }
 
-        if (!booking) return res.status(404).json({ success: false, message: "Order not found" });
+        // Generate a FRESH 6-digit collection OTP for this assignment/attempt
+        const freshCollectionOtp = Math.floor(100000 + Math.random() * 900000).toString();
 
+        booking.phlebotomistId = phlebotomistObjectId;
+        booking.status = 'Phlebotomist Assigned';
+        booking.startedAt = null;
+        booking.arrivedAt = null;
+        booking.collectedAt = null;
+
+        if (!booking.tracking) booking.tracking = {};
+        booking.tracking.otp = freshCollectionOtp;
+        booking.tracking.otpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24-hr expiry
+        booking.tracking.otpInvalidatedAt = null;
+
+        await booking.save();
+
+        // Lock driver status to Busy
         await Driver.findByIdAndUpdate(phlebotomistObjectId, { $set: { status: 'Busy' } });
 
-        // 🚨 FCM PUSH NOTIFICATION: Alert Driver on New Task
+        // Alert Driver with push notification
         await sendPushNotification(
             phlebotomistId,
             'driver',
             "New Lab Sample Collection Assigned!",
-            `You have been assigned order #${booking.bookingId}. Tap to view details.`,
-            { orderId: booking._id.toString(), type: 'lab_collection_task' }
+            `You have been assigned order #${booking.bookingId} (Attempt #${booking.collectionAttempt || 1}). Tap to view details.`,
+            { 
+                orderId: booking._id.toString(), 
+                bookingId: booking.bookingId,
+                type: 'lab_collection_task',
+                collectionAttempt: String(booking.collectionAttempt || 1)
+            }
         );
 
-        res.json({ 
+        // Alert Patient with fresh OTP
+        if (booking.userId) {
+            await sendPushNotification(
+                booking.userId,
+                'user',
+                "Phlebotomist Assigned",
+                `Phlebotomist ${driver.name} has been assigned for #${booking.bookingId}. Your pickup OTP is ${freshCollectionOtp}.`,
+                {
+                    bookingId: String(booking.bookingId),
+                    type: 'lab_phlebotomist_assigned',
+                    collectionAttempt: String(booking.collectionAttempt || 1)
+                }
+            );
+        }
+
+        return res.status(200).json({ 
             success: true, 
-            message: "Phlebotomist assigned successfully", 
+            message: "Phlebotomist assigned successfully and fresh OTP generated.", 
+            collectionAttempt: booking.collectionAttempt || 1,
             data: booking 
         });
 
     } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        console.error("Assign Staff Error:", error);
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 
@@ -267,18 +300,41 @@ const updateProgressStatus = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking not found or unauthorized access." });
         }
 
-        // Rejection requires remarks
-        if (status === 'Sample Rejected' && (!remarks || String(remarks).trim() === '')) {
+        // 1. Rejection & Recollection require mandatory remarks
+        if (['Sample Rejected', 'Recollection Required'].includes(status) && (!remarks || String(remarks).trim() === '')) {
             return res.status(400).json({
                 success: false,
-                message: "Remarks / Rejection reason is mandatory when rejecting a sample."
+                message: `Remarks / Reason is mandatory when marking '${status}'.`
             });
         }
 
-        booking.status = status;
-        if (remarks) booking.cancelReason = remarks;
+        // 2. Block Testing / Report Generated if sample was rejected or not yet received at lab
+        if (['Testing', 'Report Generated', 'Completed'].includes(status)) {
+            if (['Sample Rejected', 'Recollection Required', 'Cancelled', 'No-Show'].includes(booking.status)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Cannot transition to '${status}'. Current sample was marked '${booking.status}'. A new sample must be collected and received at lab first.`
+                });
+            }
 
-        // Follow-Up 05: Handling Sample Rejection & Recollection lifecycle
+            const isSampleAtLab = booking.status === 'Sample Received At Lab' || 
+                                  booking.status === 'Sample Deposited' || 
+                                  booking.status === 'Sample Delivered to Lab' ||
+                                  booking.status === 'Testing' ||
+                                  booking.status === 'Report Generated';
+
+            if (!isSampleAtLab && !booking.collectedAt) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Cannot start testing or generate report. Sample has not been collected or received at lab yet."
+                });
+            }
+        }
+
+        booking.status = status;
+        if (remarks) booking.cancelReason = String(remarks).trim();
+
+        // 3. Status Action: Sample Rejected
         if (status === 'Sample Rejected') {
             booking.sampleRejectionReason = String(remarks).trim();
             // Invalidate collection OTP
@@ -286,15 +342,25 @@ const updateProgressStatus = async (req, res) => {
                 booking.tracking.otp = null;
                 booking.tracking.otpInvalidatedAt = new Date();
             }
+            // Release phlebotomist if still assigned
+            if (booking.phlebotomistId) {
+                await Driver.findByIdAndUpdate(booking.phlebotomistId, { $set: { status: 'Available', isOnline: true } });
+                booking.phlebotomistId = null;
+            }
         }
 
+        // 4. Status Action: Recollection Required (New Attempt Initialization)
         if (status === 'Recollection Required') {
             booking.recollectionCount = (booking.recollectionCount || 0) + 1;
-            booking.sampleRejectionReason = remarks || "Sample recollection requested by lab.";
-            // Reset phlebotomist and timestamps so lab can dispatch freshly
+            booking.collectionAttempt = (booking.collectionAttempt || 1) + 1; // 👈 Increments attempt counter
+            booking.sampleRejectionReason = String(remarks).trim();
+
+            // Release driver from previous trip
             if (booking.phlebotomistId) {
                 await Driver.findByIdAndUpdate(booking.phlebotomistId, { $set: { status: 'Available', isOnline: true } });
             }
+
+            // Retire old trip data completely so delayed trip-1 events cannot touch trip-2
             booking.phlebotomistId = null;
             booking.startedAt = null;
             booking.arrivedAt = null;
@@ -302,9 +368,11 @@ const updateProgressStatus = async (req, res) => {
             booking.sampleTransitStartedAt = null;
             booking.sampleDeliveredToLabAt = null;
             booking.depositedAt = null;
-            // BE-LAB-03: Fresh OTP will only be generated when re-dispatched, never expose stale OTP!
+
+            // Clear old OTP. Fresh OTP will be created ONLY when newly assigned to driver
             if (booking.tracking) {
                 booking.tracking.otp = null;
+                booking.tracking.otpInvalidatedAt = new Date();
             }
         }
 
@@ -312,7 +380,7 @@ const updateProgressStatus = async (req, res) => {
             booking.depositedAt = booking.depositedAt || new Date();
         }
 
-        // Terminal or testing states: Ensure OTP is invalidated
+        // Strip collection OTP if testing has begun or finished
         if (['Testing', 'Report Generated', 'Completed'].includes(status)) {
             if (booking.tracking) {
                 booking.tracking.otp = null;
@@ -321,16 +389,16 @@ const updateProgressStatus = async (req, res) => {
 
         await booking.save();
 
-        // Notify Customer
+        // 5. Customer Notification
         if (booking.userId) {
             const pushTitle = status === 'Recollection Required' 
                 ? "Sample Recollection Required" 
-                : (status === 'Sample Rejected' ? "Sample Rejected" : (status === 'Testing' ? "Testing In Progress" : "Lab Update"));
+                : (status === 'Sample Rejected' ? "Sample Rejected by Lab" : (status === 'Testing' ? "Testing In Progress" : "Lab Update"));
             
             const pushBody = status === 'Recollection Required'
-                ? `Sample for #${booking.bookingId} was insufficient or hemolyzed. A fresh sample will be recollected.`
+                ? `Sample for #${booking.bookingId} was insufficient or hemolyzed. Reason: "${remarks}". A fresh sample collection will be scheduled.`
                 : (status === 'Sample Rejected' 
-                    ? `Sample for #${booking.bookingId} was rejected by lab. Reason: ${remarks}` 
+                    ? `Sample for #${booking.bookingId} was rejected by lab. Reason: "${remarks}".` 
                     : `Your diagnostic sample for #${booking.bookingId} is now at '${status}'.`);
 
             await sendPushNotification(
@@ -338,7 +406,12 @@ const updateProgressStatus = async (req, res) => {
                 'user',
                 pushTitle,
                 pushBody,
-                { bookingId: String(booking.bookingId), type: 'lab_progress_update', status }
+                { 
+                    bookingId: String(booking.bookingId), 
+                    type: 'lab_progress_update', 
+                    status,
+                    collectionAttempt: String(booking.collectionAttempt || 1)
+                }
             );
         }
 
@@ -349,11 +422,14 @@ const updateProgressStatus = async (req, res) => {
                 _id: booking._id,
                 bookingId: booking.bookingId,
                 status: booking.status,
-                depositedAt: booking.depositedAt,
-                recollectionCount: booking.recollectionCount || 0
+                collectionAttempt: booking.collectionAttempt || 1, // 👈 Identifies current attempt
+                recollectionCount: booking.recollectionCount || 0,
+                sampleRejectionReason: booking.sampleRejectionReason,
+                depositedAt: booking.depositedAt
             }
         });
     } catch (error) {
+        console.error("Update Progress Status Error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
