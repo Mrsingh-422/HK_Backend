@@ -4,7 +4,9 @@ const path = require('path');
 const fs = require('fs');
 const LabBooking = require('../../../models/LabBooking');
 const FileBackup = require('../../../models/FileBackup');
-const { generateSignedReportPath } = require('../../../utils/signedReportUrl');
+const { generateSignedReportPath, normalizeReportStoredPath } = require('../../../utils/signedReportUrl');
+const { isValidPdfBuffer } = require('../../../utils/pdfValidator');
+
 
 // Helper: Resolve booking by MongoDB _id or readable bookingId with ownership filter
 const findAuthorizedBooking = async (bookingParam, ownerField, ownerId) => {

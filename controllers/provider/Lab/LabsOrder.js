@@ -1928,6 +1928,12 @@ const getLabOrderDetail = async (req, res) => {
                 bookingId: booking.bookingId,
                 status: booking.status,
                 collectionType: booking.collectionType,
+                
+                // Section 8 Follow-up 05: Explicit attempt counters and rejection reason
+                collectionAttempt: Number.isInteger(booking.collectionAttempt) ? booking.collectionAttempt : 1,
+                recollectionCount: Number.isInteger(booking.recollectionCount) ? booking.recollectionCount : 0,
+                sampleRejectionReason: booking.sampleRejectionReason || null,
+
                 driverAccepted: Boolean(booking.phlebotomistId && booking.status !== 'Confirmed'),
                 acceptedAt: booking.startedAt || null,
                 assignedAt: booking.createdAt,
@@ -1950,7 +1956,6 @@ const getLabOrderDetail = async (req, res) => {
                 items: booking.items,
                 billSummary: booking.billSummary,
 
-                // Reports data
                 reportFile: booking.reportFile || null,
                 reports: booking.patientReports || [],
 
@@ -1961,7 +1966,6 @@ const getLabOrderDetail = async (req, res) => {
                     vehicleNumber: booking.phlebotomistId.vehicleNumber,
                     status: booking.phlebotomistId.status
                 } : null
-                // Note: Patient collection OTP is strictly excluded here
             }
         });
     } catch (error) {

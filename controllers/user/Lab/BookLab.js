@@ -1754,7 +1754,7 @@ const getMyBookings = async (req, res) => {
         } else if (rawTab === 'all') {
             // No status filter applied
         } else {
-            // Fallback for custom tabs
+            // Custom or exact status query
             query.status = req.query.tab;
         }
 
@@ -1769,13 +1769,14 @@ const getMyBookings = async (req, res) => {
                 .lean()
         ]);
 
-        // BE-LAB-03 & Follow-up 05: Expose attempt counters and sanitize OTP
+        // Section 8 Follow-up 05: Explicitly return attempt counters and rejection reasons on every item
         const sanitizedData = bookings.map(b => {
             const clean = sanitizeBookingOtpForCustomer(b);
             return {
                 ...clean,
-                collectionAttempt: clean.collectionAttempt || 1, // 👈 Explicit attempt number (1, 2...)
-                recollectionCount: clean.recollectionCount || 0
+                collectionAttempt: Number.isInteger(clean.collectionAttempt) ? clean.collectionAttempt : 1,
+                recollectionCount: Number.isInteger(clean.recollectionCount) ? clean.recollectionCount : 0,
+                sampleRejectionReason: clean.sampleRejectionReason || null
             };
         });
 
@@ -1797,7 +1798,7 @@ const getMyBookings = async (req, res) => {
     }
 };
 
-// @desc    Get Lab Booking Tracking Details for Customer
+// @desc    Get Lab Booking Tracking Details for Customer (Exposes Attempt Counters & Enforces Fresh 6-Digit OTP)
 // @route   GET /user/labs/details/:id/track
 // @access  Private (User)
 const getBookingDetails = async (req, res) => {
@@ -1815,23 +1816,40 @@ const getBookingDetails = async (req, res) => {
             .populate('labId', 'name address phone location profileImage')
             .populate('phlebotomistId', 'name phone vehicleNumber location status isOnline updatedAt locationUpdatedAt')
             .populate('items.tests.testId', 'testName sampleType')
-            .populate('items.packages.packageId', 'packageName sampleTypes')
-            .lean();
+            .populate('items.packages.packageId', 'packageName sampleTypes');
 
         if (!booking) {
             return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        // BE-LAB-04: Strict condition for patient-bound live tracking
-        const isHomeCollection = booking.collectionType === 'Home Collection';
-        const isHeadingToPatient = ['Phlebotomist Assigned', 'Arrived'].includes(booking.status);
-        const hasStartedTrip = Boolean(booking.startedAt);
+        // Section 8 Legacy OTP Check: For active eligible collection bookings, ensure a valid 6-digit OTP exists
+        const activeOtpStages = ['Pending', 'Confirmed', 'Phlebotomist Assigned', 'Arrived'];
+        const isOtpActive = activeOtpStages.includes(booking.status);
 
-        const driverLat = Number(booking.phlebotomistId?.location?.lat || 0);
-        const driverLng = Number(booking.phlebotomistId?.location?.lng || 0);
+        if (isOtpActive) {
+            const currentOtp = booking.tracking?.otp ? String(booking.tracking.otp).trim() : "";
+            // If OTP is 4 digits, missing, or invalid length -> issue a fresh 6-digit code (no padding!)
+            if (!currentOtp || currentOtp.length !== 6 || isNaN(Number(currentOtp))) {
+                const freshSixDigitOtp = String(crypto.randomInt(100000, 1000000));
+                if (!booking.tracking) booking.tracking = {};
+                booking.tracking.otp = freshSixDigitOtp;
+                booking.tracking.otpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+                await booking.save();
+            }
+        }
+
+        const bObj = booking.toObject();
+
+        // BE-LAB-04: Strict condition for patient-bound live tracking
+        const isHomeCollection = bObj.collectionType === 'Home Collection';
+        const isHeadingToPatient = ['Phlebotomist Assigned', 'Arrived'].includes(bObj.status);
+        const hasStartedTrip = Boolean(bObj.startedAt);
+
+        const driverLat = Number(bObj.phlebotomistId?.location?.lat || 0);
+        const driverLng = Number(bObj.phlebotomistId?.location?.lng || 0);
         const hasValidCoordinates = !(driverLat === 0 && driverLng === 0);
 
-        const lastLocationUpdate = booking.phlebotomistId?.locationUpdatedAt || booking.phlebotomistId?.updatedAt;
+        const lastLocationUpdate = bObj.phlebotomistId?.locationUpdatedAt || bObj.phlebotomistId?.updatedAt;
         const isLocationFresh = lastLocationUpdate ? (Date.now() - new Date(lastLocationUpdate).getTime() < 30 * 60 * 1000) : false;
 
         const isLiveTrackingActive = isHomeCollection && isHeadingToPatient && hasStartedTrip && hasValidCoordinates && isLocationFresh;
@@ -1844,61 +1862,60 @@ const getBookingDetails = async (req, res) => {
             };
         }
 
-        // BE-LAB-03: Strip OTP if sample is already collected, testing, cancelled, completed or no-show
-        const activeOtpStages = ['Pending', 'Confirmed', 'Phlebotomist Assigned', 'Arrived'];
-        const isOtpActive = activeOtpStages.includes(booking.status);
-        const exposedOtp = isOtpActive ? (booking.tracking?.otp || null) : null;
-
-        const isReportReady = ['Report Generated', 'Completed'].includes(booking.status);
+        // BE-LAB-03: Strip collection OTP if sample is already collected, testing, cancelled, completed or no-show
+        const exposedOtp = isOtpActive ? (bObj.tracking?.otp || null) : null;
+        const isReportReady = ['Report Generated', 'Completed'].includes(bObj.status);
 
         return res.status(200).json({
             success: true,
             data: {
-                _id: booking._id,
-                bookingId: booking.bookingId,
-                status: booking.status,
-                collectionType: booking.collectionType,
-                collectionAttempt: booking.collectionAttempt || 1, // 👈 Attempt identification
-                recollectionCount: booking.recollectionCount || 0,
-                sampleRejectionReason: booking.sampleRejectionReason || null,
-                appointmentDate: booking.appointmentDate,
-                appointmentTime: booking.appointmentTime,
-                totalPrice: booking.totalPrice || booking.billSummary?.totalAmount || 0,
-                paymentStatus: booking.paymentStatus,
-                paymentMethod: booking.paymentMethod,
+                _id: bObj._id,
+                bookingId: bObj.bookingId,
+                status: bObj.status,
+                collectionType: bObj.collectionType,
                 
-                // BE-LAB-03: Sanitized OTP
+                // Section 8 Follow-up 05: Explicit attempt counters and rejection reason
+                collectionAttempt: Number.isInteger(bObj.collectionAttempt) ? bObj.collectionAttempt : 1,
+                recollectionCount: Number.isInteger(bObj.recollectionCount) ? bObj.recollectionCount : 0,
+                sampleRejectionReason: bObj.sampleRejectionReason || null,
+
+                appointmentDate: bObj.appointmentDate,
+                appointmentTime: bObj.appointmentTime,
+                totalPrice: bObj.totalPrice || bObj.billSummary?.totalAmount || 0,
+                paymentStatus: bObj.paymentStatus,
+                paymentMethod: bObj.paymentMethod,
+                
+                // Sanitized OTP (Always 6 digits when active, null after collection)
                 otp: exposedOtp,
 
-                // BE-LAB-04: Enforced GPS cutoff
+                // Enforced GPS cutoff
                 isLiveTrackingActive,
                 driverLocation: liveDriverCoordinates,
 
-                phlebotomist: booking.phlebotomistId ? {
-                    name: booking.phlebotomistId.name,
-                    phone: isLiveTrackingActive ? booking.phlebotomistId.phone : null,
-                    vehicleNumber: booking.phlebotomistId.vehicleNumber
+                phlebotomist: bObj.phlebotomistId ? {
+                    name: bObj.phlebotomistId.name,
+                    phone: isLiveTrackingActive ? bObj.phlebotomistId.phone : null,
+                    vehicleNumber: bObj.phlebotomistId.vehicleNumber
                 } : null,
 
                 lab: {
-                    name: booking.labId?.name || "Diagnostic Lab",
-                    address: booking.labId?.address || "",
-                    phone: booking.labId?.phone || ""
+                    name: bObj.labId?.name || "Diagnostic Lab",
+                    address: bObj.labId?.address || "",
+                    phone: bObj.labId?.phone || ""
                 },
 
-                address: booking.address,
-                patients: booking.patients || [],
-                items: booking.items || { tests: [], packages: [] },
+                address: bObj.address,
+                patients: bObj.patients || [],
+                items: bObj.items || { tests: [], packages: [] },
 
-                // Published reports
-                reportFile: isReportReady ? booking.reportFile : null,
-                patientReports: isReportReady ? (booking.patientReports || []) : [],
+                reportFile: isReportReady ? bObj.reportFile : null,
+                patientReports: isReportReady ? (bObj.patientReports || []) : [],
 
-                createdAt: booking.createdAt,
-                startedAt: booking.startedAt || null,
-                arrivedAt: booking.arrivedAt || null,
-                collectedAt: booking.collectedAt || null,
-                sampleDeliveredToLabAt: booking.sampleDeliveredToLabAt || null
+                createdAt: bObj.createdAt,
+                startedAt: bObj.startedAt || null,
+                arrivedAt: bObj.arrivedAt || null,
+                collectedAt: bObj.collectedAt || null,
+                sampleDeliveredToLabAt: bObj.sampleDeliveredToLabAt || null
             }
         });
     } catch (error) {
