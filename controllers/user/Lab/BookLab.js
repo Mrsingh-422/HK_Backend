@@ -1754,7 +1754,7 @@ const getMyBookings = async (req, res) => {
         } else if (rawTab === 'all') {
             // No status filter applied
         } else {
-            // Fallback for custom or unknown tabs
+            // Fallback for custom tabs
             query.status = req.query.tab;
         }
 
@@ -1769,8 +1769,15 @@ const getMyBookings = async (req, res) => {
                 .lean()
         ]);
 
-        // BE-LAB-03: Strip collection OTP from non-active stages
-        const sanitizedData = bookings.map(b => sanitizeBookingOtpForCustomer(b));
+        // BE-LAB-03 & Follow-up 05: Expose attempt counters and sanitize OTP
+        const sanitizedData = bookings.map(b => {
+            const clean = sanitizeBookingOtpForCustomer(b);
+            return {
+                ...clean,
+                collectionAttempt: clean.collectionAttempt || 1, // 👈 Explicit attempt number (1, 2...)
+                recollectionCount: clean.recollectionCount || 0
+            };
+        });
 
         const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
 
@@ -1818,14 +1825,12 @@ const getBookingDetails = async (req, res) => {
         // BE-LAB-04: Strict condition for patient-bound live tracking
         const isHomeCollection = booking.collectionType === 'Home Collection';
         const isHeadingToPatient = ['Phlebotomist Assigned', 'Arrived'].includes(booking.status);
-        const hasStartedTrip = Boolean(booking.startedAt); // Driver must have explicitly pressed start
+        const hasStartedTrip = Boolean(booking.startedAt);
 
-        // Check if driver has fresh valid GPS coordinates (non-zero)
         const driverLat = Number(booking.phlebotomistId?.location?.lat || 0);
         const driverLng = Number(booking.phlebotomistId?.location?.lng || 0);
         const hasValidCoordinates = !(driverLat === 0 && driverLng === 0);
 
-        // Check location freshness (within last 30 mins)
         const lastLocationUpdate = booking.phlebotomistId?.locationUpdatedAt || booking.phlebotomistId?.updatedAt;
         const isLocationFresh = lastLocationUpdate ? (Date.now() - new Date(lastLocationUpdate).getTime() < 30 * 60 * 1000) : false;
 
@@ -1853,6 +1858,9 @@ const getBookingDetails = async (req, res) => {
                 bookingId: booking.bookingId,
                 status: booking.status,
                 collectionType: booking.collectionType,
+                collectionAttempt: booking.collectionAttempt || 1, // 👈 Attempt identification
+                recollectionCount: booking.recollectionCount || 0,
+                sampleRejectionReason: booking.sampleRejectionReason || null,
                 appointmentDate: booking.appointmentDate,
                 appointmentTime: booking.appointmentTime,
                 totalPrice: booking.totalPrice || booking.billSummary?.totalAmount || 0,

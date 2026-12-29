@@ -76,7 +76,7 @@ const getLabStats = async (req, res) => {
     }
 };
 
-// @desc    Get Lab Orders with Status Filters (Preserves visibility in transit & in lab)
+// @desc    Get Lab Orders with Status Filters (Exposes attempt counters)
 // @route   GET /provider/labs/orders
 // @access  Private (Lab)
 const getOrders = async (req, res) => {
@@ -90,7 +90,6 @@ const getOrders = async (req, res) => {
 
         let query = { labId };
 
-        // 🚨 BUG FIX: Map both new statuses into the vendor Active / Testing tabs
         if (tab === 'Active' || tab === 'In-Progress') {
             query.status = { 
                 $in: [
@@ -101,17 +100,17 @@ const getOrders = async (req, res) => {
                     'Sample on the way to lab', 
                     'Sample Delivered to Lab', 
                     'Sample Deposited', 
+                    'Recollection Required',
                     'Testing', 
                     'Report Generated'
                 ] 
             };
         } else if (tab === 'In-Lab') {
-            // Samples that arrived at lab and are ready for analyzer
             query.status = { $in: ['Sample Delivered to Lab', 'Sample Deposited', 'Testing', 'Report Generated'] };
         } else if (tab === 'Completed') {
             query.status = 'Completed';
         } else if (tab === 'Cancelled') {
-            query.status = { $in: ['Cancelled', 'No-Show'] };
+            query.status = { $in: ['Cancelled', 'Sample Rejected', 'No-Show'] };
         } else if (status && status !== 'All') {
             query.status = status;
         }
@@ -133,17 +132,23 @@ const getOrders = async (req, res) => {
                 .lean()
         ]);
 
-        res.status(200).json({
+        const formattedOrders = orders.map(o => ({
+            ...o,
+            collectionAttempt: o.collectionAttempt || 1, // 👈 1 on first attempt, 2 after recollection
+            recollectionCount: o.recollectionCount || 0
+        }));
+
+        return res.status(200).json({
             success: true,
             total,
-            count: orders.length,
+            count: formattedOrders.length,
             currentPage: pageNum,
             totalPages: Math.ceil(total / limitNum),
-            data: orders
+            data: formattedOrders
         });
     } catch (error) {
         console.error("Get Lab Orders Error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 

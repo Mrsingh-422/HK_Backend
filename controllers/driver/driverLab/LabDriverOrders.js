@@ -258,17 +258,16 @@ const getLabDashboard = async (req, res) => {
     }
 };
 
-// @desc    Get All Lab Assigned Orders (Maintains visibility during sample transit & deposit)
+// @desc    Get All Lab Assigned Orders for Phlebotomist (Includes collectionAttempt in select)
 // @route   GET /driver/lab/orders/list?tab=Active
 // @access  Private (Driver)
 const getDriverOrders = async (req, res) => {
     try {
         const phlebotomistId = req.user.id;
-        const { tab } = req.query; // 'Active' | 'Complete' | 'Cancelled'
+        const { tab = 'Active' } = req.query;
         
         let query = { phlebotomistId };
 
-        // 🚨 BUG FIX: Correctly map both new statuses into the respective tabs
         if (tab === 'Active') {
             query.status = { 
                 $in: [
@@ -289,22 +288,29 @@ const getDriverOrders = async (req, res) => {
                 ] 
             };
         } else if (tab === 'Cancelled') {
-            query.status = { $in: ['Cancelled', 'No-Show'] };
+            query.status = { $in: ['Cancelled', 'Sample Rejected', 'No-Show'] };
         }
 
+        // 🚨 PROJECTION FIX: Added collectionAttempt, recollectionCount & sampleRejectionReason
         const orders = await LabBooking.find(query)
-            .select('bookingId status collectionType address appointmentDate appointmentTime totalPrice billSummary createdAt sampleTransitStartedAt sampleDeliveredToLabAt')
+            .select('bookingId status collectionType address appointmentDate appointmentTime totalPrice billSummary createdAt sampleTransitStartedAt sampleDeliveredToLabAt collectionAttempt recollectionCount sampleRejectionReason')
             .sort({ createdAt: -1 })
             .lean();
 
-        res.status(200).json({ 
+        const formatted = orders.map(o => ({
+            ...o,
+            collectionAttempt: o.collectionAttempt || 1, // 👈 1 on first attempt, 2 on recollection
+            recollectionCount: o.recollectionCount || 0
+        }));
+
+        return res.status(200).json({ 
             success: true, 
-            count: orders.length, 
-            data: orders 
+            count: formatted.length, 
+            data: formatted 
         });
     } catch (error) { 
         console.error("Get Driver Orders Error:", error);
-        res.status(500).json({ success: false, message: error.message }); 
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 

@@ -71,18 +71,15 @@ const backupUploadedFilesToMongo = async (req) => {
     }
 };
 
-// =========================================================================
-// 2. FIXED AUTO-SYNC & RESTORE (Localhost + Render Dono Par Kaam Karega)
-// =========================================================================
+// @desc    Static & Auto-Sync middleware (Validates PDF integrity on confidential /user_reports requests)
 const serveAndSyncFiles = async (req, res, next) => {
     try {
         const subPath = req.path;
-        const normalizedSubPath = path.posix.normalize(subPath || '/');
+        const normalizedSubPath = path.posix.normalize((subPath || '/').replace(/\\/g, '/'));
+        const isConfidentialReport = normalizedSubPath.toLowerCase().includes('/user_reports');
 
-        // =====================================================================
-        // PRIVACY GUARD: Restrict confidential patient lab reports
-        // =====================================================================
-        if (normalizedSubPath.toLowerCase().includes('/user_reports')) {
+        // Privacy Guard for /user_reports
+        if (isConfidentialReport) {
             const hasValidSignature = verifySignedReportQuery(
                 normalizedSubPath,
                 req.query?.exp,
@@ -147,26 +144,46 @@ const serveAndSyncFiles = async (req, res, next) => {
             }
         }
 
-        const localPath = path.join(__dirname, '..', 'public', 'uploads', subPath);
+        const localPath = path.join(__dirname, '..', 'public', 'uploads', normalizedSubPath);
         const folderDir = path.dirname(localPath);
-        const cleanDbPath = `/uploads${subPath}`.replace(/\\/g, '/');
+        const cleanDbPath = `/uploads${normalizedSubPath}`.replace(/\\/g, '/');
 
-        // 1. Serve from local disk if present
+        // 1. Serve from local disk if present & valid
         if (fs.existsSync(localPath) && fs.lstatSync(localPath).isFile()) {
-            return res.sendFile(localPath);
+            if (isConfidentialReport && normalizedSubPath.toLowerCase().endsWith('.pdf')) {
+                const diskBuf = fs.readFileSync(localPath);
+                if (isValidPdfBuffer(diskBuf)) {
+                    res.setHeader('Content-Type', 'application/pdf');
+                    return res.sendFile(localPath);
+                }
+                // Corrupt 95-byte file on disk -> try restoring from FileBackup before returning 422
+            } else {
+                return res.sendFile(localPath);
+            }
         }
 
-        // 2. Restore from MongoDB FileBackup if missing on disk
+        // 2. Restore from MongoDB FileBackup
         const backup = await FileBackup.findOne({
             $or: [
                 { filePath: cleanDbPath },
-                { fileName: path.basename(subPath) }
+                { fileName: path.posix.basename(normalizedSubPath) }
             ]
         }).lean();
 
         if (backup && backup.fileData) {
+            const rawBuf = backup.fileData.buffer ? Buffer.from(backup.fileData.buffer) : Buffer.from(backup.fileData);
+            if (isConfidentialReport && normalizedSubPath.toLowerCase().endsWith('.pdf')) {
+                if (!isValidPdfBuffer(rawBuf)) {
+                    return res.status(422).json({
+                        success: false,
+                        errorType: 'INVALID_PDF',
+                        message: "Stored report PDF is corrupted or invalid."
+                    });
+                }
+            }
+
             if (!fs.existsSync(folderDir)) fs.mkdirSync(folderDir, { recursive: true });
-            fs.writeFileSync(localPath, backup.fileData.buffer || backup.fileData);
+            fs.writeFileSync(localPath, rawBuf);
 
             res.setHeader('Content-Type', backup.mimeType || 'application/pdf');
             return res.sendFile(localPath);
@@ -175,17 +192,35 @@ const serveAndSyncFiles = async (req, res, next) => {
         // 3. Fallback sync from live Render server in local dev
         if (process.env.NODE_ENV === 'development' || !process.env.RENDER) {
             try {
-                const remoteUrl = `${LIVE_RENDER_URL}/public/uploads${subPath}`;
+                const remoteUrl = `${LIVE_RENDER_URL}/public/uploads${normalizedSubPath}`;
                 const response = await axios.get(remoteUrl, { responseType: 'arraybuffer', timeout: 4000 });
-
                 if (response.data) {
-                    if (!fs.existsSync(folderDir)) fs.mkdirSync(folderDir, { recursive: true });
-                    fs.writeFileSync(localPath, Buffer.from(response.data));
-                    return res.sendFile(localPath);
+                    const remoteBuf = Buffer.from(response.data);
+                    if (!isConfidentialReport || isValidPdfBuffer(remoteBuf)) {
+                        if (!fs.existsSync(folderDir)) fs.mkdirSync(folderDir, { recursive: true });
+                        fs.writeFileSync(localPath, remoteBuf);
+                        return res.sendFile(localPath);
+                    }
                 }
-            } catch (netErr) {
-                // Ignore remote fallback error
+            } catch (netErr) {}
+        }
+
+        // BE-LAB-02: If file is still corrupt on disk, return 422 instead of 200 or 404
+        if (isConfidentialReport) {
+            if (fs.existsSync(localPath) && fs.lstatSync(localPath).isFile()) {
+                const checkBuf = fs.readFileSync(localPath);
+                if (!isValidPdfBuffer(checkBuf)) {
+                    return res.status(422).json({
+                        success: false,
+                        errorType: 'INVALID_PDF',
+                        message: "Stored report PDF is invalid or corrupted."
+                    });
+                }
             }
+            return res.status(404).json({
+                success: false,
+                message: "Report PDF file not found on storage."
+            });
         }
 
         next();
