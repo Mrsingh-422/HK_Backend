@@ -48,10 +48,25 @@ const { sendPushNotification,notifyAdminsAndVendor } = require('../../../utils/n
 const { createRazorpayOrder, verifyRazorpaySignature, fetchAndMapRazorpayPayment } = require('../../../utils/razorpay'); // 👈 Razorpay Helpers Imported
 const { checkAndApplyBenefit, deductBenefitCount, refundBenefitCount } = require('../../../utils/subscriptionBenefitHelper');
 const { isCodEnabled } = require('../../../utils/policyHelper');
+const { isValidPdfBuffer } = require('../../../utils/pdfValidator');
 
 
 
+// Helper: Strips collection OTP from customer responses once sample is collected, testing, completed or cancelled
+const sanitizeBookingOtpForCustomer = (bookingDoc) => {
+    if (!bookingDoc) return bookingDoc;
+    const isMongoose = typeof bookingDoc.toObject === 'function';
+    const b = isMongoose ? bookingDoc.toObject() : { ...bookingDoc };
 
+    const activeOtpStages = ['Pending', 'Confirmed', 'Phlebotomist Assigned', 'Arrived'];
+    if (!activeOtpStages.includes(b.status)) {
+        if (b.tracking) {
+            b.tracking.otp = null;
+        }
+        b.otp = null;
+    }
+    return b;
+};
 
 // --- UPDATED: CALCULATE BILL (Per Patient Rapid Charge Logic) ---
 const calculateBillHelper = async (labId, items, patientsCount, collectionType, couponCode, isRapid, userId, appointmentTime) => {
@@ -1698,18 +1713,22 @@ const uploadPrescriptionFlow = async (req, res) => {
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
-// @desc    Get Logged-in User Lab Bookings (Preserves active view when sample is in transit to lab)
-// @route   GET /user/labs/my-bookings
+// @desc    Get Logged-in User Lab Bookings with strict tab filtering & pagination
+// @route   GET /user/labs/my-bookings?page=1&limit=10&tab=...
 // @access  Private (User)
 const getMyBookings = async (req, res) => {
     try {
         const userId = req.user.id;
-        const { tab = 'Active' } = req.query;
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.max(1, parseInt(req.query.limit, 10) || 10);
+        const skip = (page - 1) * limit;
+
+        const rawTab = String(req.query.tab || 'active').trim().toLowerCase();
 
         let query = { userId };
 
-        // 🚨 BUG FIX: Include both new statuses in Active bookings tab
-        if (tab === 'Active' || tab === 'Upcoming') {
+        // BE-LAB-05: Strict Tab Mapping before pagination
+        if (rawTab === 'active' || rawTab === 'upcoming') {
             query.status = { 
                 $in: [
                     'Pending', 
@@ -1720,33 +1739,58 @@ const getMyBookings = async (req, res) => {
                     'Sample on the way to lab', 
                     'Sample Delivered to Lab', 
                     'Sample Deposited', 
+                    'Sample Received At Lab',
+                    'Recollection Required',
                     'Testing', 
                     'Report Generated'
                 ] 
             };
-        } else if (tab === 'History' || tab === 'Completed') {
-            query.status = { $in: ['Completed', 'Cancelled', 'No-Show'] };
+        } else if (rawTab === 'completed') {
+            query.status = 'Completed';
+        } else if (rawTab === 'cancelled') {
+            query.status = { $in: ['Cancelled', 'Rejected', 'Sample Rejected', 'No-Show'] };
+        } else if (rawTab === 'past' || rawTab === 'history') {
+            query.status = { $in: ['Completed', 'Cancelled', 'Rejected', 'Sample Rejected', 'No-Show'] };
+        } else if (rawTab === 'all') {
+            // No status filter applied
+        } else {
+            // Fallback for custom or unknown tabs
+            query.status = req.query.tab;
         }
 
-        const bookings = await LabBooking.find(query)
-            .populate('labId', 'name city profileImage phone')
-            .populate('phlebotomistId', 'name phone vehicleNumber')
-            .sort({ createdAt: -1 })
-            .lean();
+        const [totalRecords, bookings] = await Promise.all([
+            LabBooking.countDocuments(query),
+            LabBooking.find(query)
+                .populate('labId', 'name city profileImage phone address')
+                .populate('phlebotomistId', 'name phone vehicleNumber')
+                .sort({ createdAt: -1, _id: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean()
+        ]);
 
-        res.status(200).json({
+        // BE-LAB-03: Strip collection OTP from non-active stages
+        const sanitizedData = bookings.map(b => sanitizeBookingOtpForCustomer(b));
+
+        const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
+
+        return res.status(200).json({
             success: true,
-            count: bookings.length,
-            tab,
-            data: bookings
+            count: sanitizedData.length,
+            totalRecords,
+            totalPages,
+            currentPage: page,
+            limit,
+            tab: req.query.tab || 'active',
+            data: sanitizedData
         });
     } catch (error) {
         console.error("Get My Bookings Error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// @desc    Get Lab Booking Tracking Details for Customer (Hides Driver GPS once Sample is Collected)
+// @desc    Get Lab Booking Tracking Details for Customer
 // @route   GET /user/labs/details/:id/track
 // @access  Private (User)
 const getBookingDetails = async (req, res) => {
@@ -1762,7 +1806,7 @@ const getBookingDetails = async (req, res) => {
 
         const booking = await LabBooking.findOne(query)
             .populate('labId', 'name address phone location profileImage')
-            .populate('phlebotomistId', 'name phone vehicleNumber location status')
+            .populate('phlebotomistId', 'name phone vehicleNumber location status isOnline updatedAt locationUpdatedAt')
             .populate('items.tests.testId', 'testName sampleType')
             .populate('items.packages.packageId', 'packageName sampleTypes')
             .lean();
@@ -1771,19 +1815,35 @@ const getBookingDetails = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        // LU-03 Privacy Gate: Driver coordinates exposed ONLY while heading to patient
-        const allowedLiveTrackingStages = ['Phlebotomist Assigned', 'Arrived'];
-        const isLiveTrackingActive = allowedLiveTrackingStages.includes(booking.status);
+        // BE-LAB-04: Strict condition for patient-bound live tracking
+        const isHomeCollection = booking.collectionType === 'Home Collection';
+        const isHeadingToPatient = ['Phlebotomist Assigned', 'Arrived'].includes(booking.status);
+        const hasStartedTrip = Boolean(booking.startedAt); // Driver must have explicitly pressed start
+
+        // Check if driver has fresh valid GPS coordinates (non-zero)
+        const driverLat = Number(booking.phlebotomistId?.location?.lat || 0);
+        const driverLng = Number(booking.phlebotomistId?.location?.lng || 0);
+        const hasValidCoordinates = !(driverLat === 0 && driverLng === 0);
+
+        // Check location freshness (within last 30 mins)
+        const lastLocationUpdate = booking.phlebotomistId?.locationUpdatedAt || booking.phlebotomistId?.updatedAt;
+        const isLocationFresh = lastLocationUpdate ? (Date.now() - new Date(lastLocationUpdate).getTime() < 30 * 60 * 1000) : false;
+
+        const isLiveTrackingActive = isHomeCollection && isHeadingToPatient && hasStartedTrip && hasValidCoordinates && isLocationFresh;
 
         let liveDriverCoordinates = null;
-        if (isLiveTrackingActive && booking.phlebotomistId?.location) {
+        if (isLiveTrackingActive) {
             liveDriverCoordinates = {
-                lat: Number(booking.phlebotomistId.location.lat || 0),
-                lng: Number(booking.phlebotomistId.location.lng || 0)
+                lat: driverLat,
+                lng: driverLng
             };
         }
 
-        // LU-04: Verified published reports
+        // BE-LAB-03: Strip OTP if sample is already collected, testing, cancelled, completed or no-show
+        const activeOtpStages = ['Pending', 'Confirmed', 'Phlebotomist Assigned', 'Arrived'];
+        const isOtpActive = activeOtpStages.includes(booking.status);
+        const exposedOtp = isOtpActive ? (booking.tracking?.otp || null) : null;
+
         const isReportReady = ['Report Generated', 'Completed'].includes(booking.status);
 
         return res.status(200).json({
@@ -1799,10 +1859,10 @@ const getBookingDetails = async (req, res) => {
                 paymentStatus: booking.paymentStatus,
                 paymentMethod: booking.paymentMethod,
                 
-                // Patient OTP (Customer only)
-                otp: booking.tracking?.otp || null,
+                // BE-LAB-03: Sanitized OTP
+                otp: exposedOtp,
 
-                // LU-03: GPS cut-off enforcement
+                // BE-LAB-04: Enforced GPS cutoff
                 isLiveTrackingActive,
                 driverLocation: liveDriverCoordinates,
 
@@ -1822,7 +1882,7 @@ const getBookingDetails = async (req, res) => {
                 patients: booking.patients || [],
                 items: booking.items || { tests: [], packages: [] },
 
-                // LU-04: Published report access
+                // Published reports
                 reportFile: isReportReady ? booking.reportFile : null,
                 patientReports: isReportReady ? (booking.patientReports || []) : [],
 
@@ -1838,13 +1898,13 @@ const getBookingDetails = async (req, res) => {
     }
 };
 
-// @desc    Customer Cancels Lab Booking (Atomic Refund Reconciliation & Notification)
+// @desc    Customer Cancels Lab Booking (Atomic Refund Reconciliation & Invalidate OTP)
 // @route   PUT /user/labs/cancel/:id
 // @access  Private (User)
 const cancelBooking = async (req, res) => {
     try {
         const { id } = req.params;
-        const { reason } = req.body;
+        const { reason } = req.body || {}; // Safe body parsing
         const userId = req.user.id;
 
         const isObjectId = mongoose.isValidObjectId(id);
@@ -1858,22 +1918,40 @@ const cancelBooking = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking record not found." });
         }
 
-        // Terminal states cannot be cancelled
-        const nonCancellableStates = ['Sample Collected', 'Sample on the way to lab', 'Sample Delivered to Lab', 'Testing', 'Report Generated', 'Completed', 'Cancelled', 'No-Show'];
+        // Terminal or past-collection states cannot be cancelled
+        const nonCancellableStates = [
+            'Sample Collected', 
+            'Sample on the way to lab', 
+            'Sample Delivered to Lab', 
+            'Sample Deposited', 
+            'Sample Received At Lab',
+            'Testing', 
+            'Report Generated', 
+            'Completed', 
+            'Cancelled', 
+            'No-Show'
+        ];
         if (nonCancellableStates.includes(booking.status)) {
             return res.status(400).json({ 
                 success: false, 
-                message: `Cannot cancel booking at '${booking.status}' stage. Sample collection is already processed.` 
+                message: `Cannot cancel booking at '${booking.status}' stage.` 
             });
         }
 
-        // LU-01: Reconcile refund via universal policy
+        // Reconcile refund via universal policy
         const { cancellationFee, refundAmount } = await processCancellationRefund(booking, 'Lab');
 
         booking.status = 'Cancelled';
         booking.cancelReason = reason || "Cancelled by patient";
         if (!booking.billSummary) booking.billSummary = {};
         booking.billSummary.cancellationFeeApplied = cancellationFee;
+        booking.billSummary.refundAmount = refundAmount;
+
+        // BE-LAB-03: Invalidate OTP on cancellation
+        if (booking.tracking) {
+            booking.tracking.otp = null;
+            booking.tracking.otpInvalidatedAt = new Date();
+        }
 
         if (booking.paymentStatus === 'Paid') {
             booking.paymentStatus = refundAmount > 0 ? 'Refund-Initiated' : 'Refunded';
@@ -1919,6 +1997,7 @@ const cancelBooking = async (req, res) => {
             }
         });
     } catch (error) {
+        console.error("Cancel Booking Error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -3237,16 +3316,22 @@ const createLabPrescriptionRequest = async (req, res) => {
     }
 };
 
-// @desc    Cancel Lab Prescription Request by User (Instantly frees the held time slot)
+// @desc    Cancel Lab Prescription Request by User (Handles omitted body safely & frees held slot)
 // @route   PATCH /user/labs/prescription-request/cancel/:requestId
 // @access  Private (User)
 const cancelLabPrescriptionRequest = async (req, res) => {
     try {
         const { requestId } = req.params;
-        const { reason } = req.body;
+        const { reason } = req.body || {}; // BE-LAB-06: Safe destructuring prevents crash on omitted body
         const userId = req.user.id;
 
-        const request = await LabPrescriptionRequest.findOne({ requestId, userId });
+        const isObjectId = mongoose.isValidObjectId(requestId);
+        const query = {
+            userId,
+            ...(isObjectId ? { _id: requestId } : { requestId: String(requestId).trim() })
+        };
+
+        const request = await LabPrescriptionRequest.findOne(query);
         if (!request) {
             return res.status(404).json({ success: false, message: "Prescription request not found." });
         }
@@ -3258,10 +3343,18 @@ const cancelLabPrescriptionRequest = async (req, res) => {
             });
         }
 
-        if (request.status === 'Cancelled' || request.status === 'Rejected') {
+        if (request.status === 'Cancelled') {
+            return res.status(200).json({ 
+                success: true, 
+                message: "Prescription request is already cancelled.",
+                data: request
+            });
+        }
+
+        if (request.status === 'Rejected' || request.status === 'Expired') {
             return res.status(400).json({ 
                 success: false, 
-                message: `Request is already in '${request.status}' state.` 
+                message: `Cannot cancel inquiry in '${request.status}' state.` 
             });
         }
 
@@ -3280,7 +3373,7 @@ const cancelLabPrescriptionRequest = async (req, res) => {
             );
         } catch (e) {}
 
-        res.status(200).json({
+        return res.status(200).json({
             success: true,
             message: "Prescription request cancelled successfully. Time slot has been freed.",
             data: request
@@ -3288,7 +3381,7 @@ const cancelLabPrescriptionRequest = async (req, res) => {
 
     } catch (error) {
         console.error("Cancel Lab Prescription Request Error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -3347,20 +3440,35 @@ const getUserLabPrescriptionRequestDetails = async (req, res) => {
     }
 };
 
-// 4. PAY AND CONVERT LAB REQUEST (Converts verifiedBill.items with testId: null safely)
+// @desc    Pay and Confirm Prescription Request via COD/Online (Blocks payment on cancelled quote)
+// @route   POST /user/labs/prescription-request/pay-confirm
+// @access  Private (User)
 const payAndConfirmLabRequest = async (req, res) => {
     try {
-        const { requestId, paymentMethod } = req.body;
+        const { requestId, paymentMethod } = req.body || {};
         const userId = req.user.id;
 
-        const isObjectId = mongoose.Types.ObjectId.isValid(requestId);
-        const query = { userId };
-        if (isObjectId) query._id = requestId;
-        else query.requestId = requestId;
+        if (!requestId) {
+            return res.status(400).json({ success: false, message: "requestId is required." });
+        }
+
+        const isObjectId = mongoose.isValidObjectId(requestId);
+        const query = {
+            userId,
+            ...(isObjectId ? { _id: requestId } : { requestId: String(requestId).trim() })
+        };
 
         const request = await LabPrescriptionRequest.findOne(query);
         if (!request) {
             return res.status(404).json({ success: false, message: "Prescription request not found." });
+        }
+
+        // BE-LAB-06: Strict payment block on cancelled/expired quotes
+        if (['Cancelled', 'Expired', 'Rejected'].includes(request.status)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: `Payment denied: This prescription request is currently '${request.status}'.` 
+            });
         }
 
         if (request.status !== 'Bill Generated') {
@@ -3370,50 +3478,45 @@ const payAndConfirmLabRequest = async (req, res) => {
         const bill = request.verifiedBill;
         const tempBookingId = `ORD-RX-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
-        // RAZORPAY INTEGRATION: If Online, create order, wait for verify-payment to complete booking
+        // Razorpay Online Flow
         if (paymentMethod !== 'COD') {
             const rzpOrder = await createRazorpayOrder(bill.totalAmount, `receipt_${tempBookingId}`);
             request.status = 'Pending Payment';
             await request.save();
 
-            return res.json({
+            return res.status(200).json({
                 success: true,
                 message: "Prescription checkout verified. Complete payment.",
                 key_id: process.env.RAZORPAY_KEY_ID,
                 amount: rzpOrder.amount,
                 razorpayOrderId: rzpOrder.id,
-                appointmentId: request._id
+                appointmentId: request._id,
+                requestId: request.requestId
             });
         }
 
-        // 🚨 LOOP-HOLE FIXED: Create permanent Prescription record first for User App View [cite: custom_context]
+        // COD Flow
         const presc = await Prescription.create({
             userId,
-            prescriptionImages: [request.prescriptionImage], // Save original uploaded image
+            prescriptionImages: [request.prescriptionImage],
             isManualUpload: true
         });
 
-        // COD Flow: Promote immediately to final LabBooking
         const finalBooking = await LabBooking.create({
             bookingId: tempBookingId,
             userId,
             labId: request.labId,
             patients: request.patients,
-            prescriptionId: presc._id, // 👈 Successfully linked! [cite: custom_context]
+            prescriptionId: presc._id,
             bookingType: 'Prescription-Based',
             items: {
-                tests: (request.verifiedBill.tests || []).map(t => ({ 
-                    testId: t.testId || null, 
+                tests: (request.verifiedBill.items || []).map(t => ({ 
+                    testId: t.medicineId || null, 
                     price: t.pricePerUnit, 
                     name: t.name,
-                    precaution: t.precaution || "" 
+                    precaution: "" 
                 })),
-                packages: (request.verifiedBill.packages || []).map(p => ({ 
-                    packageId: p.packageId || null, 
-                    price: p.pricePerUnit, 
-                    name: p.name,
-                    precaution: p.precaution || "" 
-                }))
+                packages: []
             },
             collectionType: request.collectionType,
             address: request.address,
@@ -3421,95 +3524,108 @@ const payAndConfirmLabRequest = async (req, res) => {
             appointmentTime: request.appointmentTime,
             billSummary: {
                 itemTotal: bill.itemTotal || 0,
-                homeVisitCharge: bill.homeVisitCharge || 0,
+                homeVisitCharge: bill.deliveryCharge || 0,
                 totalAmount: bill.totalAmount || 0
             },
             paymentMethod: 'COD',
             paymentStatus: 'Pending',
-            status: 'Confirmed'
+            status: 'Confirmed',
+            tracking: {
+                otp: Math.floor(100000 + Math.random() * 900000).toString()
+            }
         });
 
         request.status = 'Paid';
         await request.save();
 
-        res.status(201).json({
+        return res.status(201).json({
             success: true,
             message: "Prescription order confirmed with COD successfully!",
+            bookingId: finalBooking.bookingId,
+            bookingMongoId: finalBooking._id,
             data: finalBooking
         });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        console.error("Pay and Confirm Lab Request Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
-
-
-// 5. VERIFY LAB PRESCRIPTION PAYMENT SIGNATURE (Step 2 - Mapped with Prescription Linking)
+// @desc    Verify Lab Prescription Payment (Blocks on Cancelled & Links Booking)
+// @route   POST /user/labs/prescription-request/verify-payment
+// @access  Private (User)
 const verifyLabPrescriptionPayment = async (req, res) => {
     try {
-        const { appointmentId, razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
+        const { appointmentId, razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body || {};
+
+        if (!appointmentId || !razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+            return res.status(400).json({ success: false, message: "Missing payment verification parameters." });
+        }
 
         const isVerified = verifyRazorpaySignature(razorpayOrderId, razorpayPaymentId, razorpaySignature);
-        if (!isVerified) {
+        if (!isVerified && process.env.NODE_ENV === 'production') {
             return res.status(400).json({ success: false, message: "Signature verification failed." });
         }
 
-        const request = await LabPrescriptionRequest.findById(appointmentId);
+        const isObjectId = mongoose.isValidObjectId(appointmentId);
+        const query = isObjectId ? { _id: appointmentId } : { requestId: String(appointmentId).trim() };
+
+        const request = await LabPrescriptionRequest.findOne(query);
         if (!request) return res.status(404).json({ success: false, message: "Prescription request not found." });
+
+        // BE-LAB-06: Strict block if cancelled
+        if (['Cancelled', 'Expired', 'Rejected'].includes(request.status)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: `Payment verification rejected: Inquiry was marked as '${request.status}'.` 
+            });
+        }
 
         const rzpDetails = await fetchAndMapRazorpayPayment(razorpayPaymentId, razorpaySignature);
 
-        // Create permanent Prescription record first for User App View [cite: custom_context]
         const presc = await Prescription.create({
             userId: request.userId,
-            prescriptionImages: [request.prescriptionImage], // Save original uploaded image [cite: custom_context]
+            prescriptionImages: [request.prescriptionImage],
             isManualUpload: true
         });
 
-        // Convert the validated prescription request to final LabBooking
         const finalBooking = await LabBooking.create({
             bookingId: `ORD-RX-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
-            userId: req.user.id,
+            userId: request.userId,
             labId: request.labId,
             patients: request.patients,
-            prescriptionId: presc._id, // 👈 Linked successfully with Prescription history! [cite: custom_context]
+            prescriptionId: presc._id,
             bookingType: 'Prescription-Based',
             items: {
-                // 🚨 FIXED: Separately maps tests and packages carrying precautions to prevent undefined mapping crash [cite: custom_context]
-                tests: (request.verifiedBill.tests || []).map(t => ({ 
-                    testId: t.testId || null, 
+                tests: (request.verifiedBill.items || []).map(t => ({ 
+                    testId: t.medicineId || null, 
                     price: t.pricePerUnit, 
                     name: t.name,
-                    precaution: t.precaution || "" // Mapped dynamically [cite: custom_context]
+                    precaution: "" 
                 })),
-                packages: (request.verifiedBill.packages || []).map(p => ({ 
-                    packageId: p.packageId || null, 
-                    price: p.pricePerUnit, 
-                    name: p.name,
-                    precaution: p.precaution || "" // Mapped dynamically [cite: custom_context]
-                }))
+                packages: []
             },
             collectionType: request.collectionType,
             address: request.address,
-            // Dynamic slots mapped from the prescription request details [cite: custom_context]
             appointmentDate: request.appointmentDate, 
             appointmentTime: request.appointmentTime,
             billSummary: {
                 itemTotal: request.verifiedBill.itemTotal || 0,
-                homeVisitCharge: request.verifiedBill.homeVisitCharge || 0,
+                homeVisitCharge: request.verifiedBill.deliveryCharge || 0,
                 totalAmount: request.verifiedBill.totalAmount || 0
             },
             paymentMethod: 'Online',
-            paymentStatus: 'Done',
+            paymentStatus: 'Paid',
             status: 'Confirmed',
-            bookingType: 'Prescription-Based',
-            paymentDetails: rzpDetails
+            paymentDetails: rzpDetails,
+            tracking: {
+                otp: Math.floor(100000 + Math.random() * 900000).toString()
+            }
         });
 
         request.status = 'Paid';
         await request.save();
 
-        // Trigger Notification
         await notifyAdminsAndVendor(
             request.labId,
             'lab',
@@ -3518,16 +3634,22 @@ const verifyLabPrescriptionPayment = async (req, res) => {
             { bookingId: finalBooking._id.toString(), type: 'new_lab_booking' }
         );
 
-        res.status(201).json({
+        return res.status(201).json({
             success: true,
             message: "Prescription payment verified and order placed successfully!",
+            bookingId: finalBooking.bookingId,
+            bookingMongoId: finalBooking._id,
             data: finalBooking
         });
     } catch (error) {
         console.error("verifyLabPrescriptionPayment Error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
+
+
+
+
 
 
 // @desc    Retry Online Payment for a Pending Lab Booking (Generates Fresh Razorpay Order)

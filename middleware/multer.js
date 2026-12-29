@@ -5,6 +5,7 @@ const fs = require('fs');
 const { hasAwsCredentials, s3Client } = require('../config/s3');
 
 const { backupUploadedFilesToMongo } = require('./storageSync'); // Import the backup function
+const { isValidPdfBuffer } = require('../utils/pdfValidator');
 
 // Helper to create directory if not exists
 const ensureDir = (dir) => {

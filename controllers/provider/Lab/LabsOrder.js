@@ -14,6 +14,8 @@ const NoShowConfig = require('../../../models/NoShowConfig');
 const Driver = require('../../../models/Driver');
 const Lab = require('../../../models/Lab');
 const DriverNotification = require('../../../models/DriverNotification');
+const { backupBufferToMongo } = require('../../../middleware/storageSync');
+const { isValidPdfBuffer } = require('../../../utils/pdfValidator');
 
 
 
@@ -228,13 +230,13 @@ const assignStaff = async (req, res) => {
     }
 };
 
-// @desc    Lab Vendor Updates Testing Status (Acknowledge Receipt or Reject Sample)
+// @desc    Lab Vendor Updates Testing Status (Strict Rejection & Recollection Rules)
 // @route   PATCH /provider/labs/update-progress/:orderId
 // @access  Private (Lab Vendor)
 const updateProgressStatus = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { status, remarks } = req.body;
+        const { status, remarks } = req.body || {};
         const labId = req.user.id;
 
         const allowedTransitions = [
@@ -265,32 +267,71 @@ const updateProgressStatus = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking not found or unauthorized access." });
         }
 
-        // Block testing or report generation if sample was rejected
-        if (booking.status === 'Sample Rejected' && status !== 'Recollection Required') {
-            return res.status(400).json({ 
-                success: false, 
-                message: "This sample was rejected. Request recollection before testing." 
+        // Rejection requires remarks
+        if (status === 'Sample Rejected' && (!remarks || String(remarks).trim() === '')) {
+            return res.status(400).json({
+                success: false,
+                message: "Remarks / Rejection reason is mandatory when rejecting a sample."
             });
         }
 
         booking.status = status;
         if (remarks) booking.cancelReason = remarks;
 
+        // Follow-Up 05: Handling Sample Rejection & Recollection lifecycle
+        if (status === 'Sample Rejected') {
+            booking.sampleRejectionReason = String(remarks).trim();
+            // Invalidate collection OTP
+            if (booking.tracking) {
+                booking.tracking.otp = null;
+                booking.tracking.otpInvalidatedAt = new Date();
+            }
+        }
+
+        if (status === 'Recollection Required') {
+            booking.recollectionCount = (booking.recollectionCount || 0) + 1;
+            booking.sampleRejectionReason = remarks || "Sample recollection requested by lab.";
+            // Reset phlebotomist and timestamps so lab can dispatch freshly
+            if (booking.phlebotomistId) {
+                await Driver.findByIdAndUpdate(booking.phlebotomistId, { $set: { status: 'Available', isOnline: true } });
+            }
+            booking.phlebotomistId = null;
+            booking.startedAt = null;
+            booking.arrivedAt = null;
+            booking.collectedAt = null;
+            booking.sampleTransitStartedAt = null;
+            booking.sampleDeliveredToLabAt = null;
+            booking.depositedAt = null;
+            // BE-LAB-03: Fresh OTP will only be generated when re-dispatched, never expose stale OTP!
+            if (booking.tracking) {
+                booking.tracking.otp = null;
+            }
+        }
+
         if (status === 'Sample Received At Lab' || status === 'Sample Deposited') {
             booking.depositedAt = booking.depositedAt || new Date();
         }
 
+        // Terminal or testing states: Ensure OTP is invalidated
+        if (['Testing', 'Report Generated', 'Completed'].includes(status)) {
+            if (booking.tracking) {
+                booking.tracking.otp = null;
+            }
+        }
+
         await booking.save();
 
-        // Notify Customer if sample rejected or testing started
+        // Notify Customer
         if (booking.userId) {
             const pushTitle = status === 'Recollection Required' 
                 ? "Sample Recollection Required" 
-                : (status === 'Testing' ? "Testing In Progress" : "Lab Update");
+                : (status === 'Sample Rejected' ? "Sample Rejected" : (status === 'Testing' ? "Testing In Progress" : "Lab Update"));
             
             const pushBody = status === 'Recollection Required'
-                ? `Sample for #${booking.bookingId} was insufficient or hemolyzed. A new sample will be collected.`
-                : `Your diagnostic sample for #${booking.bookingId} is now at '${status}'.`;
+                ? `Sample for #${booking.bookingId} was insufficient or hemolyzed. A fresh sample will be recollected.`
+                : (status === 'Sample Rejected' 
+                    ? `Sample for #${booking.bookingId} was rejected by lab. Reason: ${remarks}` 
+                    : `Your diagnostic sample for #${booking.bookingId} is now at '${status}'.`);
 
             await sendPushNotification(
                 booking.userId,
@@ -308,7 +349,8 @@ const updateProgressStatus = async (req, res) => {
                 _id: booking._id,
                 bookingId: booking.bookingId,
                 status: booking.status,
-                depositedAt: booking.depositedAt
+                depositedAt: booking.depositedAt,
+                recollectionCount: booking.recollectionCount || 0
             }
         });
     } catch (error) {
@@ -316,46 +358,83 @@ const updateProgressStatus = async (req, res) => {
     }
 };
 
-// @desc    Upload Diagnostic Report PDF for Specific Patient (Multi-Patient Safe)
+// @desc    Upload Diagnostic Report PDF for Specific Patient (Validates PDF & Populates patientReports)
 // @route   POST /provider/labs/upload-report/:orderId
 // @access  Private (Lab)
 const uploadReport = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { patientId } = req.body; // Target patient identifier (e.g. 'Self' or family member ID)
+        const { patientId } = req.body || {};
         const labId = req.user.id;
 
-        if (!req.file && (!req.files || req.files.length === 0)) {
-            return res.status(400).json({ success: false, message: "Please upload a valid report PDF/image file." });
+        const uploadedFile = req.file || (req.files && req.files.length > 0 ? req.files[0] : null);
+
+        if (!uploadedFile) {
+            return res.status(400).json({ success: false, message: "Please upload a valid report PDF file." });
         }
 
-        const uploadedFilePath = req.file ? req.file.path.replace(/\\/g, "/") : req.files[0].path.replace(/\\/g, "/");
+        // BE-LAB-02: Check file on disk before publishing
+        const diskPath = uploadedFile.path;
+        if (!fs.existsSync(diskPath)) {
+            return res.status(400).json({ success: false, message: "Uploaded file could not be stored." });
+        }
+        const fileBuffer = fs.readFileSync(diskPath);
+        if (!isValidPdfBuffer(fileBuffer)) {
+            if (fs.existsSync(diskPath)) fs.unlinkSync(diskPath);
+            return res.status(400).json({ 
+                success: false, 
+                errorType: 'INVALID_PDF',
+                message: "Uploaded file is corrupted, truncated (e.g. dummy test file), or not a valid PDF." 
+            });
+        }
+
+        const uploadedFilePath = '/' + diskPath.replace(/\\/g, '/').replace(/^\/?public\//, '');
 
         const booking = await LabBooking.findOne({ _id: orderId, labId });
         if (!booking) {
             return res.status(404).json({ success: false, message: "Lab booking not found or unauthorized." });
         }
 
-        const targetPatientId = patientId ? String(patientId).trim() : (booking.patients[0]?.patientId || "Self");
-
-        // 1. Update individual patient subdocument report
-        const patientIndex = booking.patients.findIndex(p => String(p.patientId) === targetPatientId);
+        // BE-LAB-01: Resolve target patient correctly
+        let targetPatientId = patientId ? String(patientId).trim() : null;
         let targetPatientName = "Patient";
 
-        if (patientIndex > -1) {
-            booking.patients[patientIndex].medicalReport = uploadedFilePath;
-            targetPatientName = booking.patients[patientIndex].name;
+        if (!targetPatientId && Array.isArray(booking.patients) && booking.patients.length === 1) {
+            targetPatientId = String(booking.patients[0].patientId || booking.patients[0]._id || "Self");
+            targetPatientName = booking.patients[0].name || "Patient";
+        } else if (targetPatientId && Array.isArray(booking.patients)) {
+            const p = booking.patients.find(pt => 
+                String(pt.patientId) === targetPatientId || 
+                String(pt._id) === targetPatientId ||
+                (targetPatientId.toLowerCase() === 'self' && pt.relation === 'Self')
+            );
+            if (p) {
+                targetPatientId = String(p.patientId || p._id || "Self");
+                targetPatientName = p.name || "Patient";
+            }
         }
 
-        // 2. Push or Update inside patientReports array
+        if (!targetPatientId) {
+            targetPatientId = "Self";
+        }
+
+        // 1. Update individual patient in patients array
+        if (Array.isArray(booking.patients)) {
+            const pIdx = booking.patients.findIndex(pt => String(pt.patientId) === targetPatientId || String(pt._id) === targetPatientId);
+            if (pIdx > -1) {
+                booking.patients[pIdx].medicalReport = uploadedFilePath;
+            }
+        }
+
+        // 2. Populate patientReports[] mapping (Critical for BE-LAB-01)
         if (!Array.isArray(booking.patientReports)) {
             booking.patientReports = [];
         }
 
-        const reportEntryIndex = booking.patientReports.findIndex(pr => String(pr.patientId) === targetPatientId);
-        if (reportEntryIndex > -1) {
-            booking.patientReports[reportEntryIndex].reportFile = uploadedFilePath;
-            booking.patientReports[reportEntryIndex].patientName = targetPatientName;
+        const reportIdx = booking.patientReports.findIndex(pr => String(pr.patientId) === targetPatientId);
+        if (reportIdx > -1) {
+            booking.patientReports[reportIdx].reportFile = uploadedFilePath;
+            booking.patientReports[reportIdx].patientName = targetPatientName;
         } else {
             booking.patientReports.push({
                 patientId: targetPatientId,
@@ -364,35 +443,33 @@ const uploadReport = async (req, res) => {
             });
         }
 
-        // Backward compatibility fallback for single report view
+        // Backup to Mongo for durable persistence across redeployments
+        await backupBufferToMongo(uploadedFilePath, fileBuffer, 'application/pdf');
+
+        // Backward compatibility fallback
         booking.reportFile = uploadedFilePath;
 
-        // 3. Strict Check: Are all patients' reports uploaded?
-        const totalPatientsCount = booking.patients.length;
-        const reportsCount = booking.patientReports.length;
-
-        if (reportsCount >= totalPatientsCount) {
-            booking.status = 'Completed'; // All reports delivered!
+        const totalPatients = booking.patients?.length || 1;
+        if (booking.patientReports.length >= totalPatients) {
+            booking.status = 'Completed';
         } else {
-            booking.status = 'Report Generated'; // Partial reports uploaded, wait for remaining
+            booking.status = 'Report Generated';
+        }
+
+        // BE-LAB-03: Invalidate OTP once report is uploaded
+        if (booking.tracking) {
+            booking.tracking.otp = null;
         }
 
         await booking.save();
 
-        // 4. Notify Patient App
         if (booking.userId) {
             try {
-                const isAllDone = booking.status === 'Completed';
-                const notifTitle = isAllDone ? "🎉 Diagnostic Reports Ready!" : "📄 New Test Report Uploaded";
-                const notifMsg = isAllDone 
-                    ? `All test reports for Booking #${booking.bookingId} have been uploaded and finalized.`
-                    : `Report for ${targetPatientName} has been uploaded. Other reports are in progress.`;
-
                 await sendPushNotification(
                     booking.userId,
                     'user',
-                    notifTitle,
-                    notifMsg,
+                    "📄 Test Report Ready",
+                    `Diagnostic report for ${targetPatientName} (Booking #${booking.bookingId}) has been published.`,
                     { bookingId: booking._id.toString(), type: 'lab_report_uploaded' }
                 );
             } catch (e) {}
@@ -400,14 +477,13 @@ const uploadReport = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: `Report for ${targetPatientName} uploaded successfully. (${reportsCount}/${totalPatientsCount} completed)`,
+            message: `Report for ${targetPatientName} uploaded successfully.`,
             bookingStatus: booking.status,
             patientReports: booking.patientReports,
             data: booking
         });
-
     } catch (error) {
-        console.error("Upload Lab Report Error:", error);
+        console.error("Upload Report Error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -613,16 +689,15 @@ const getReportData = async (req, res) => {
 };
 
 
-// @desc    Upload & Publish Lab Report PDF (Accepts reportFile or report fields)
+// @desc    Upload & Publish Lab Report PDF from LIMS Client Console (Validates PDF before publishing)
 // @route   POST /provider/labs/upload-client-pdf/:orderId
 // @access  Private (Lab Vendor)
 const uploadClientGeneratedPDF = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { patientId } = req.body;
+        const { patientId } = req.body || {};
         const labId = req.user.id;
 
-        // Support both reportFile and report file fields
         let uploadedFile = null;
         if (req.files?.reportFile && req.files.reportFile[0]) {
             uploadedFile = req.files.reportFile[0];
@@ -639,6 +714,21 @@ const uploadClientGeneratedPDF = async (req, res) => {
             });
         }
 
+        // BE-LAB-02: Check for valid non-corrupt PDF
+        const diskPath = uploadedFile.path;
+        if (!fs.existsSync(diskPath)) {
+            return res.status(400).json({ success: false, message: "Uploaded PDF file could not be read." });
+        }
+        const fileBuffer = fs.readFileSync(diskPath);
+        if (!isValidPdfBuffer(fileBuffer)) {
+            if (fs.existsSync(diskPath)) fs.unlinkSync(diskPath);
+            return res.status(400).json({ 
+                success: false, 
+                errorType: 'INVALID_PDF',
+                message: "Uploaded file is not a valid PDF or is corrupted (must be >= 256 bytes with %%EOF marker)." 
+            });
+        }
+
         const isObjectId = mongoose.isValidObjectId(orderId);
         const query = {
             labId,
@@ -650,29 +740,55 @@ const uploadClientGeneratedPDF = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking record not found or access denied." });
         }
 
-        const reportUrl = `/uploads/user_reports/${uploadedFile.filename}`;
+        const reportUrl = '/' + diskPath.replace(/\\/g, '/').replace(/^\/?public\//, '');
 
-        // 1. Set root report file
+        // Backup to Mongo for durable persistence
+        await backupBufferToMongo(reportUrl, fileBuffer, 'application/pdf');
+
         booking.reportFile = reportUrl;
         booking.status = 'Completed';
 
-        // 2. Set patient-specific report entry if patientId provided
-        if (patientId) {
-            if (!Array.isArray(booking.patientReports)) booking.patientReports = [];
-            const existingIdx = booking.patientReports.findIndex(p => String(p.patientId) === String(patientId));
-            if (existingIdx > -1) {
-                booking.patientReports[existingIdx].reportFile = reportUrl;
-            } else {
-                booking.patientReports.push({
-                    patientId: String(patientId),
-                    reportFile: reportUrl
-                });
+        // BE-LAB-03: Destroy collection OTP on report publication
+        if (booking.tracking) {
+            booking.tracking.otp = null;
+        }
+
+        // BE-LAB-01: Update patientReports mapping
+        let targetPatientId = patientId ? String(patientId).trim() : null;
+        let targetPatientName = "Patient";
+
+        if (!targetPatientId && Array.isArray(booking.patients) && booking.patients.length === 1) {
+            targetPatientId = String(booking.patients[0].patientId || booking.patients[0]._id || "Self");
+            targetPatientName = booking.patients[0].name || "Patient";
+        } else if (targetPatientId && Array.isArray(booking.patients)) {
+            const p = booking.patients.find(pt => 
+                String(pt.patientId) === targetPatientId || 
+                String(pt._id) === targetPatientId ||
+                (targetPatientId.toLowerCase() === 'self' && pt.relation === 'Self')
+            );
+            if (p) {
+                targetPatientId = String(p.patientId || p._id || "Self");
+                targetPatientName = p.name || "Patient";
             }
+        }
+
+        if (!targetPatientId) targetPatientId = "Self";
+
+        if (!Array.isArray(booking.patientReports)) booking.patientReports = [];
+        const existingIdx = booking.patientReports.findIndex(p => String(p.patientId) === targetPatientId);
+        if (existingIdx > -1) {
+            booking.patientReports[existingIdx].reportFile = reportUrl;
+            booking.patientReports[existingIdx].patientName = targetPatientName;
+        } else {
+            booking.patientReports.push({
+                patientId: targetPatientId,
+                patientName: targetPatientName,
+                reportFile: reportUrl
+            });
         }
 
         await booking.save();
 
-        // 3. Dispatch Push Notification to Patient
         if (booking.userId) {
             await sendPushNotification(
                 booking.userId,
@@ -700,6 +816,7 @@ const uploadClientGeneratedPDF = async (req, res) => {
             }
         });
     } catch (error) {
+        console.error("Upload Client PDF Error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };

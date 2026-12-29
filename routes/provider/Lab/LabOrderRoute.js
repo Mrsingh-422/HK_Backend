@@ -51,7 +51,7 @@ router.patch('/assign-staff/:orderId', protect('provider'), assignStaff);
 
 // Update testing status
 router.patch('/update-progress/:orderId', protect('provider'), updateProgressStatus);
- 
+
 // Upload report PDF
 router.post('/upload-report/:orderId', protect('provider'), labReportUpload, uploadReport);
 
@@ -120,7 +120,6 @@ router.post('/walk-in/no-show', protect('provider'), labWalkInNoShow);
 
 /////////////// controller in ReportAccess.js file
 // Fix LV-07 Multer mismatch (labDocUploads -> labReportUpload)
-router.post('/upload-report/:orderId', protect('provider'), labReportUpload, uploadReport);
 
 router.get('/reports/signed-url/:bookingId', protect('provider'), getLabVendorReportSignedUrl);
 router.get('/reports/download/:bookingId', protect('provider'), downloadLabVendorReport);

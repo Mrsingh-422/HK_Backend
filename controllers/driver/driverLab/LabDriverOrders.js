@@ -611,12 +611,12 @@ const arriveAtLocation = async (req, res) => {
 };
 
 
-// @desc    Phlebotomist Verifies Sample Collection OTP (Omit & Destroy OTP on Verification)
+// @desc    Phlebotomist Verifies Sample Collection OTP (Permanently destroys OTP & ends customer live tracking)
 // @route   POST /driver/lab/orders/verify-otp
 // @access  Private (Driver)
 const verifySampleCollection = async (req, res) => {
     try {
-        const { orderId, otp, idToken } = req.body;
+        const { orderId, otp } = req.body || {};
         const driverId = req.user.id;
 
         if (!orderId) {
@@ -647,7 +647,6 @@ const verifySampleCollection = async (req, res) => {
             });
         }
 
-        // Strict 6-Digit OTP verification
         const incomingOtp = String(otp || "").trim();
         const expectedOtp = order.tracking?.otp ? String(order.tracking.otp).trim() : null;
 
@@ -662,9 +661,10 @@ const verifySampleCollection = async (req, res) => {
         order.status = 'Sample Collected';
         order.collectedAt = now;
 
-        // P0 LU-03: Permanently destroy OTP after verification
+        // BE-LAB-03: Invalidate and destroy collection OTP permanently
         if (order.tracking) {
             order.tracking.otp = null;
+            order.tracking.otpInvalidatedAt = now;
         }
 
         await order.save();
@@ -680,6 +680,7 @@ const verifySampleCollection = async (req, res) => {
             } 
         });
     } catch (error) { 
+        console.error("Verify Sample Collection Error:", error);
         return res.status(500).json({ success: false, message: error.message }); 
     }
 };
@@ -1175,7 +1176,7 @@ const getAboutContent = async (req, res) => {
     }
 };
 
-// @desc    Generate Doorstep Payment QR Code with Genuine UPI URI
+// @desc    Generate Doorstep Payment QR Code with Idempotent Retry Handling
 // @route   POST /driver/lab/orders/doorstep-payment/:id
 // @access  Private (Driver)
 const createDoorstepOrder = async (req, res) => {
@@ -1194,27 +1195,44 @@ const createDoorstepOrder = async (req, res) => {
             return res.status(404).json({ success: false, message: "Active booking not found or unauthorized access." });
         }
 
+        if (booking.paymentStatus === 'Paid') {
+            return res.status(400).json({ 
+                success: false, 
+                message: "This booking is already paid. Cannot create a new payment request." 
+            });
+        }
+
         const amountDue = Number(booking.totalPrice || booking.billSummary?.totalAmount || 0);
         if (amountDue <= 0) {
             return res.status(400).json({ success: false, message: "Amount due must be greater than zero." });
         }
 
-        const receiptId = `rcpt_${String(booking.bookingId).replace(/\D/g, '').slice(-6)}_${Date.now().toString().slice(-4)}`;
-        const razorpayOrder = await createRazorpayOrder(amountDue, receiptId);
+        // Idempotency: If a Razorpay order was already generated in the last 15 minutes, reuse it
+        let rzpOrderId = booking.paymentDetails?.razorpayOrderId;
+        const lastPaidAt = booking.paymentDetails?.paidAt;
+        const isRecentOrder = rzpOrderId && booking.updatedAt && (Date.now() - new Date(booking.updatedAt).getTime() < 14 * 60 * 1000);
 
-        // Merchant VPA from Lab Bank Details or Platform Fallback
+        if (!isRecentOrder || !rzpOrderId) {
+            const receiptId = `rcpt_${String(booking.bookingId).replace(/\D/g, '').slice(-6)}_${Date.now().toString().slice(-4)}`;
+            const razorpayOrder = await createRazorpayOrder(amountDue, receiptId);
+            rzpOrderId = razorpayOrder.id;
+
+            if (!booking.paymentDetails) booking.paymentDetails = {};
+            booking.paymentDetails.razorpayOrderId = rzpOrderId;
+            await booking.save();
+        }
+
         const merchantVpa = booking.labId?.bankDetails?.upiId || "healthkangaroo@icici";
         const merchantName = booking.labId?.name || "Health Kangaroo Lab";
 
-        // Standard Indian UPI Deep-Link Format
-        const upiUri = `upi://pay?pa=${merchantVpa}&pn=${encodeURIComponent(merchantName)}&am=${amountDue.toFixed(2)}&cu=INR&tr=${razorpayOrder.id}&tn=${encodeURIComponent('Lab Test ' + booking.bookingId)}`;
+        const upiUri = `upi://pay?pa=${merchantVpa}&pn=${encodeURIComponent(merchantName)}&am=${amountDue.toFixed(2)}&cu=INR&tr=${rzpOrderId}&tn=${encodeURIComponent('Lab Test ' + booking.bookingId)}`;
         const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(upiUri)}`;
-        const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15-Minute Expiry
+        const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
 
         return res.status(200).json({
             success: true,
             data: {
-                razorpayOrderId: razorpayOrder.id,
+                razorpayOrderId: rzpOrderId,
                 qrString: upiUri,
                 upiUri: upiUri,
                 qrImageUrl: qrImageUrl,
@@ -1424,20 +1442,35 @@ const rejectOrderWithReason = async (req, res) => {
     }
 };
 
+// @desc    Phlebotomist Reports Patient No-Show / Unreachable (Idempotent Safe)
+// @route   POST /driver/lab/orders/no-response/:orderId
+// @access  Private (Driver)
 const reportNoResponse = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { noShowComments } = req.body; 
+        const { noShowComments } = req.body || {}; 
         const driverId = req.user.id;
 
-        const order = await LabBooking.findById(orderId);
-        if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const query = {
+            ...(isObjectId ? { _id: orderId } : { bookingId: String(orderId).trim() }),
+            phlebotomistId: driverId
+        };
 
-        if (!order.phlebotomistId || order.phlebotomistId.toString() !== driverId) {
-            return res.status(403).json({ success: false, message: "Unauthorized" });
+        const order = await LabBooking.findOne(query);
+        if (!order) return res.status(404).json({ success: false, message: "Order not found or unauthorized access." });
+
+        // Follow-Up 03: Idempotent check (Do not duplicate action or penalty)
+        if (order.status === 'No-Show') {
+            return res.status(200).json({
+                success: true,
+                message: "No-Show has already been recorded for this booking.",
+                noShowFeeApplied: order.billSummary?.noShowFeeApplied || 0,
+                data: order
+            });
         }
 
-        const totalPaid = order.billSummary?.totalAmount || 0;
+        const totalPaid = Number(order.billSummary?.totalAmount || order.totalPrice || 0);
         let noShowFee = 0;
 
         const config = await NoShowConfig.findOne({ vendorType: 'Lab', isActive: true });
@@ -1448,26 +1481,37 @@ const reportNoResponse = async (req, res) => {
         }
 
         order.status = 'No-Show';
-        order.noShowComments = noShowComments || "Patient not responding";
+        order.noShowComments = noShowComments || "Patient not responding at doorstep.";
         order.cancelReason = "No Show - Patient Unreachable";
         
         if (!order.billSummary) order.billSummary = {};
         order.billSummary.noShowFeeApplied = noShowFee;
-        order.paymentStatus = noShowFee > 0 ? 'Refund-Initiated' : 'Refunded';
+        order.billSummary.refundAmount = Math.max(0, totalPaid - noShowFee);
+
+        // BE-LAB-03: Strip collection OTP on No-Show
+        if (order.tracking) {
+            order.tracking.otp = null;
+            order.tracking.otpInvalidatedAt = new Date();
+        }
+
+        if (order.paymentStatus === 'Paid') {
+            order.paymentStatus = (totalPaid - noShowFee) > 0 ? 'Refund-Initiated' : 'Refunded';
+        }
 
         await order.save();
 
-        // Release Phlebotomist status back to available
-        await Driver.findByIdAndUpdate(driverId, { status: 'Available' });
+        // Release Phlebotomist driver back to Available
+        await Driver.findByIdAndUpdate(driverId, { $set: { status: 'Available', isOnline: true } });
 
-        res.json({ 
+        return res.status(200).json({ 
             success: true, 
-            message: "Home Collection No-Show logged successfully. Driver released.", 
+            message: "Home Collection No-Show logged successfully. Phlebotomist released.", 
             noShowFeeApplied: noShowFee,
             data: order 
         });
     } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        console.error("Report No Response Error:", error);
+        return res.status(500).json({ success: false, message: error.message }); 
     }
 };
 

@@ -9,6 +9,7 @@ const Admin = require('../models/Admin');
 const { verifySignedReportQuery } = require('../utils/signedReportUrl');
 
 const LIVE_RENDER_URL = "https://hk-backend-9jm8.onrender.com";
+const { isValidPdfBuffer } = require('../utils/pdfValidator');
 
 // =========================================================================
 // 1. COMPRESSED BACKUP TO MONGODB (Max ~50KB per image to save 512MB space)
